@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useState, useEffect, useRef, useCallback, useMemo, useId } from "react";
@@ -28,6 +27,7 @@ import { createVideoGenerationConcurrencyPool } from "../utils/videoGenerationCo
 import { formatErrorMessage } from "../utils/formatError.js";
 import { scopedPersistKey, migrateLegacyPersistKey } from "../persistKey.js";
 import DrawModal from "./DrawModal.jsx";
+import StudioOutputPreviewModal from "./StudioOutputPreviewModal.jsx";
 import ModelParameterControls from "./ModelParameterControls.jsx";
 import { VideoOptionControl, VideoSettingsControl } from "./VideoModelControls.jsx";
 import MobileGenerationActions, {
@@ -43,6 +43,7 @@ import {
   getResolutionsForI2VModel,
   getEffectsForI2VModel,
   getDefaultEffectForI2VModel,
+  getV2VModelById,
 } from "../models.js";
 import {
   getFamilyVariant,
@@ -53,6 +54,7 @@ import {
 import {
   isVideoPickerEntryVisibleForApiProvider,
   isVideoModelVisibleForApiProvider,
+  resolveVideoVariantForApiProvider,
 } from "../videoGenerativeProviders.js";
 import {
   pickerEntryGatewaySlug,
@@ -83,10 +85,16 @@ import {
 import {
   buildSupplementalInputPayload,
   createModelParameterValues,
-  getSupplementalModelInputs,
+  getPromptSupplementalModelInputs,
   mergeModelParameterValues,
 } from "../modelParameters.js";
-import { getCompatibleContinuationSources, getContinuationConfig, isContinuationSourceModel } from "../videoToolCapabilities.js";
+import {
+  getCompatibleContinuationSources,
+  getContinuationConfig,
+  getVideoStudioUploadMaxBytes,
+  getVideoToolPresentation,
+  isContinuationSourceModel,
+} from "../videoToolCapabilities.js";
 import {
   appendVideoWorkflowMedia,
   buildVideoWorkflowMediaParams,
@@ -106,6 +114,7 @@ import {
   resolveVideoBaseVariant,
   resolveVideoWorkflowVariant,
   validateVideoWorkflowMedia,
+  videoWorkflowCatalog,
 } from "../videoWorkflows.js";
 import {
   PROMPT_CONTROL_LABEL_CLASS,
@@ -873,6 +882,8 @@ export default function VideoStudio({
   apiKey,
   storageScope = null,
   apiProviderId = "muapi-proxy",
+  /** OWeb host: `"t2v"` on `/studio/video`, `"i2v"` on `/studio/video/image-to-video`. */
+  routeMode = null,
   onGenerationStart,
   onGenerationEnd,
   onGenerationComplete,
@@ -882,6 +893,8 @@ export default function VideoStudio({
   droppedFiles,
   onFilesHandled,
   locale = "en",
+  initialPrompt = null,
+  autoGenerateToken = null,
 }) {
   const copy = useMemo(() => resolveCopy(en, zh, locale), [locale]);
   const router = useRouter();
@@ -923,7 +936,7 @@ export default function VideoStudio({
   }, [apiProviderId]);
 
   // ── generation state ──
-  const [imageMode, setImageMode] = useState(false); // i2v
+  const [imageMode, setImageMode] = useState(() => routeMode === "i2v"); // i2v
   const [v2vMode, setV2vMode] = useState(false);
   const [selectedWorkflowId, setSelectedWorkflowId] = useState(null);
 
@@ -980,7 +993,7 @@ export default function VideoStudio({
 
   // ── generation / canvas ──
   const [generateError, setGenerateError] = useState(null);
-  const [fullscreenUrl, setFullscreenUrl] = useState(null);
+  const [outputPreview, setOutputPreview] = useState(null);
   const [canvasUrl, setCanvasUrl] = useState(null);
   const [canvasModel, setCanvasModel] = useState(null);
   const [showCanvas, setShowCanvas] = useState(false);
@@ -1045,6 +1058,9 @@ export default function VideoStudio({
   // ── derived data ──
   const history = historyItems ?? localHistory;
   const activeVideoJobs = useMemo(() => countActiveVideoJobs(history), [history]);
+  // Compact panels (viewport <= 1023px, including the Command studio rail) render
+  // MobileFlowPrompt, which reads `generating` on every paint. Wide layout does not.
+  const generating = activeVideoJobs > 0;
 
   const patchLocalHistoryEntry = useCallback((entryId, patch) => {
     setLocalHistory((prev) => patchVideoHistoryEntry(prev, entryId, patch));
@@ -1194,6 +1210,8 @@ export default function VideoStudio({
   const selectedFamily =
     videoModelCatalog.familyById.get(selectedFamilyId) || defaultFamily;
   const currentFamilyMode = v2vMode ? "v2v" : imageMode ? "i2v" : "t2v";
+  const v2vToolSelected = Boolean(getV2VModelById(selectedModel));
+  const useV2VGeneration = v2vMode || v2vToolSelected;
   const workflowFamily = getVideoWorkflowFamily(selectedFamilyId);
   const selectedWorkflow = selectedWorkflowId
     ? workflowFamily?.workflowById.get(selectedWorkflowId) || null
@@ -1405,7 +1423,7 @@ export default function VideoStudio({
     : [], [groupedConfiguration, workflowFamily, getSelectionPlan, describeSelectionAdjustments, groupCopy]);
   const promptDisabled = Boolean(selectedVeoTool && !selectedVariant?.model.inputs?.prompt) || shouldDisableVideoPrompt(
     selectedVariant?.model,
-    currentFamilyMode,
+    useV2VGeneration ? "v2v" : currentFamilyMode,
   );
   const workflowMediaSlots = useMemo(
     () => selectedWorkflowId
@@ -1416,7 +1434,7 @@ export default function VideoStudio({
   const currentModelCapabilities = getModelMediaCapabilities(selectedVariant?.model);
   const supplementalInputs = useMemo(
     () => {
-      const inputs = getSupplementalModelInputs(selectedVariant?.model);
+      const inputs = getPromptSupplementalModelInputs(selectedVariant?.model);
       return groupedConfiguration
         ? inputs.filter(({ key }) => key !== "omni_reference_task_type").map(({ key, schema }) => ({
             key, schema: {
@@ -1524,7 +1542,24 @@ export default function VideoStudio({
     const current = videoModelCatalog.variantById.get(selectedModel)?.model;
     if (current && isVideoModelVisibleForApiProvider(current, apiProviderId)) {
       if (apiProviderId === "comfy-runpod" && v2vMode) setV2vMode(false);
+      if (apiProviderId === "heygen-gateway" && !v2vMode) setV2vMode(true);
       return;
+    }
+
+    const mappedVariant = resolveVideoVariantForApiProvider(
+      videoModelCatalog,
+      selectedModel,
+      apiProviderId,
+      v2vMode ? "v2v" : imageMode ? "i2v" : "t2v",
+    );
+    if (mappedVariant) {
+      const mappedFamily = videoModelCatalog.familyByVariantId.get(mappedVariant.model.id);
+      if (mappedFamily) {
+        if (apiProviderId === "comfy-runpod" && v2vMode) setV2vMode(false);
+        if (apiProviderId === "heygen-gateway" && !v2vMode) setV2vMode(true);
+        applyUserSelectedVariant(mappedVariant, mappedVariant.mode, mappedFamily);
+        return;
+      }
     }
 
     const preferredVariantId =
@@ -1532,7 +1567,9 @@ export default function VideoStudio({
         ? imageMode
           ? "oweb-sol-i2v"
           : "oweb-sol-t2v"
-        : null;
+        : apiProviderId === "heygen-gateway"
+          ? "heygen-video-translate"
+          : null;
     const preferred = preferredVariantId
       ? videoModelCatalog.variantById.get(preferredVariantId)
       : null;
@@ -1546,6 +1583,10 @@ export default function VideoStudio({
     if (!family) return;
 
     if (apiProviderId === "comfy-runpod") setV2vMode(false);
+    if (apiProviderId === "heygen-gateway") {
+      setV2vMode(true);
+      setImageMode(false);
+    }
     const mode = target.mode || (imageMode ? "i2v" : "t2v");
     setImageMode(mode === "i2v");
     applyUserSelectedVariant(target, mode, family);
@@ -1561,7 +1602,22 @@ export default function VideoStudio({
   useEffect(() => {
     try {
       const stored = localStorage.getItem(PERSIST_KEY);
-      if (stored) {
+      if (!stored) {
+        if (routeMode === "i2v") {
+          const variant = getFamilyVariant(
+            videoModelCatalog,
+            defaultFamily,
+            "i2v",
+            defaultModel.id,
+          );
+          if (variant) {
+            applySelectedVariant(variant, "i2v", defaultFamily, null);
+          } else {
+            setImageMode(true);
+            setV2vMode(false);
+          }
+        }
+      } else {
         const data = JSON.parse(stored);
         let restoredMode = data.v2vMode ? "v2v" : data.imageMode ? "i2v" : "t2v";
         let restoredModelId = data.selectedModel || defaultModel.id;
@@ -1598,6 +1654,36 @@ export default function VideoStudio({
               ),
             );
           }
+        }
+        // URL wins over last-session mode so Image to video nav actually opens i2v.
+        if ((routeMode === "i2v" || routeMode === "t2v") && restoredMode !== routeMode) {
+          const family =
+            videoModelCatalog.familyById.get(restoredFamilyId) || defaultFamily;
+          const variant = getFamilyVariant(
+            videoModelCatalog,
+            family,
+            routeMode,
+            restoredModelId,
+          );
+          if (variant) {
+            restoredModelId = variant.model.id;
+            restoredModel = variant.model;
+            restoredFamilyId = family.id;
+            restoredWorkflowId = null;
+            setSelectedModel(restoredModelId);
+            setSelectedFamilyId(restoredFamilyId);
+            setSelectedWorkflowId(null);
+            setModelParameterValues(
+              mergeModelParameterValues(
+                restoredModel,
+                data.modelParameterValues || {},
+              ),
+            );
+          }
+          restoredMode = routeMode;
+        }
+        if (getV2VModelById(restoredModelId) && restoredMode !== "v2v") {
+          restoredMode = "v2v";
         }
         setImageMode(restoredMode === "i2v");
         setV2vMode(restoredMode === "v2v");
@@ -1645,7 +1731,9 @@ export default function VideoStudio({
           }
         }
         setWorkflowMediaDrafts(persistedDrafts);
-        if (data.prompt) setPrompt(data.prompt);
+        // A chat handoff already on this mount replaces the stored draft below.
+        const handoffPrompt = typeof initialPrompt === "string" ? initialPrompt.trim() : "";
+        if (data.prompt && !handoffPrompt) setPrompt(data.prompt);
         if (data.localHistory) {
           setLocalHistory(stripNonPersistableVideoHistory(data.localHistory));
         }
@@ -1669,7 +1757,59 @@ export default function VideoStudio({
     } finally {
       hasRestored.current = true;
     }
+    // Initial routeMode / applySelectedVariant are intentional mount-only captures.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [applyControlsForModel, defaultModel.id]);
+
+  // Declared after the load effect so this setPrompt wins in the same flush.
+  // The ref ignores a repeat of the same text (including Strict Mode's second pass).
+  const appliedInitialPromptRef = useRef(null);
+  useEffect(() => {
+    if (typeof initialPrompt !== "string") return;
+    const nextPrompt = initialPrompt.trim();
+    if (!nextPrompt) return;
+    if (appliedInitialPromptRef.current === nextPrompt) return;
+    appliedInitialPromptRef.current = nextPrompt;
+    setPrompt(nextPrompt);
+  }, [initialPrompt]);
+
+  // Keep generation mode aligned with `/studio/video` vs `/studio/video/image-to-video`.
+  useEffect(() => {
+    if (!hasRestored.current) return;
+    if (routeMode !== "i2v" && routeMode !== "t2v") return;
+    const current = v2vMode ? "v2v" : imageMode ? "i2v" : "t2v";
+    if (current === routeMode) return;
+    const family =
+      videoModelCatalog.familyById.get(selectionRef.current.selectedFamilyId) ||
+      defaultFamily;
+    const variant = getFamilyVariant(
+      videoModelCatalog,
+      family,
+      routeMode,
+      selectionRef.current.selectedModel,
+    );
+    if (variant) {
+      applyUserSelectedVariant(variant, routeMode, family, null);
+    } else {
+      setV2vMode(false);
+      setImageMode(routeMode === "i2v");
+    }
+    // Only react to URL changes — mode/v2v are read for comparison, not as triggers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [routeMode, applyUserSelectedVariant, defaultFamily]);
+
+  // When the user switches t2v/i2v inside the studio, keep the sidebar URL in sync.
+  // Intentionally depends on imageMode/v2vMode only — not routeMode — so a nav click
+  // that updates the URL does not immediately bounce back to the previous path.
+  useEffect(() => {
+    if (!hasRestored.current) return;
+    if (routeMode !== "i2v" && routeMode !== "t2v") return;
+    if (v2vMode) return;
+    const onI2vRoute = routeMode === "i2v";
+    if (imageMode === onI2vRoute) return;
+    router.push(imageMode ? "/studio/video/image-to-video" : "/studio/video");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imageMode, v2vMode, router]);
 
   // ── Persistence: Save ────────────────────────────────────────────────────
   useEffect(() => {
@@ -1911,11 +2051,27 @@ export default function VideoStudio({
 
       const selectedFiles = Array.from(files).slice(0, remaining);
       if (selectedFiles.length === 0) return;
-      const options = slot.mediaType === "image"
-        ? { label: slot.label, maxBytes: 10 * 1024 * 1024, setUploading: setImageUploading, setProgress: setImageProgress }
-        : slot.mediaType === "video"
-          ? { label: slot.label, maxBytes: 50 * 1024 * 1024, setUploading: setVideoUploading, setProgress: setVideoProgress }
-          : { label: slot.label, maxBytes: 50 * 1024 * 1024, setUploading: setAudioUploading, setProgress: setAudioProgress };
+      const uploadMediaType =
+        slot.mediaType === "image" ? "image" : slot.mediaType === "video" ? "video" : "audio";
+      const maxBytes = getVideoStudioUploadMaxBytes(targetModel, uploadMediaType, {
+        v2vMode: selectionAtStart.v2vMode,
+      });
+      const options = {
+        label: slot.label,
+        maxBytes,
+        setUploading:
+          uploadMediaType === "image"
+            ? setImageUploading
+            : uploadMediaType === "video"
+              ? setVideoUploading
+              : setAudioUploading,
+        setProgress:
+          uploadMediaType === "image"
+            ? setImageProgress
+            : uploadMediaType === "video"
+              ? setVideoProgress
+              : setAudioProgress,
+      };
 
       const uploadKey = `${draftKey}:${slot.id}`;
       workflowUploadSlotRef.current = uploadKey;
@@ -2029,11 +2185,15 @@ export default function VideoStudio({
       const remaining = Math.max(mainLimit - currentUrls.length, 0);
       if (remaining === 0) return;
 
-      const options = mediaType === "image"
-        ? { label: copy.media.image, maxBytes: 10 * 1024 * 1024, setUploading: setImageUploading, setProgress: setImageProgress }
-        : mediaType === "video"
-          ? { label: copy.media.video, maxBytes: 50 * 1024 * 1024, setUploading: setVideoUploading, setProgress: setVideoProgress }
-          : { label: copy.media.audio, maxBytes: 50 * 1024 * 1024, setUploading: setAudioUploading, setProgress: setAudioProgress };
+      const maxBytes = getVideoStudioUploadMaxBytes(target.variant.model, mediaType, {
+        v2vMode: selectionAtStart.v2vMode,
+      });
+      const options =
+        mediaType === "image"
+          ? { label: copy.media.image, maxBytes, setUploading: setImageUploading, setProgress: setImageProgress }
+          : mediaType === "video"
+            ? { label: copy.media.video, maxBytes, setUploading: setVideoUploading, setProgress: setVideoProgress }
+            : { label: copy.media.audio, maxBytes, setUploading: setAudioUploading, setProgress: setAudioProgress };
       const urls = await uploadFiles(Array.from(files).slice(0, remaining), options);
       applyReferenceUrls(mediaType, urls, target, selectionAtStart);
     },
@@ -2077,7 +2237,7 @@ export default function VideoStudio({
   // Initialise controls for default model on mount
   useEffect(() => {
     if (hasRestored.current) return;
-    applyControlsForModel(defaultModel.id, false, false);
+    applyControlsForModel(defaultModel.id, routeMode === "i2v", false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -2230,6 +2390,25 @@ export default function VideoStudio({
           ? variantsByMode[category]
           : variantsByMode[currentFamilyMode] || defaultVariant;
         if (!candidate) return;
+        if (apiProviderId === "vercel-ai-gateway") {
+          const gatewayVariant = resolveVideoVariantForApiProvider(
+            videoModelCatalog,
+            candidate.model.id,
+            apiProviderId,
+            candidate.mode,
+          );
+          if (gatewayVariant) {
+            const gatewayFamily = videoModelCatalog.familyByVariantId.get(
+              gatewayVariant.model.id,
+            );
+            if (gatewayFamily) {
+              applyUserSelectedVariant(gatewayVariant, gatewayVariant.mode, gatewayFamily);
+              return;
+            }
+          }
+          toast.error(groupCopy.incompatible);
+          return;
+        }
         const targetFamily = getVideoWorkflowFamily(family.id);
         const workflowId = category === "all" && selectedWorkflowId &&
           targetFamily?.workflowById.has(selectedWorkflowId)
@@ -2399,6 +2578,7 @@ export default function VideoStudio({
       modelParameterValues: { ...generationParameterValues },
     } : {};
     const isExtendMode = currentModel?.requiresRequestId;
+    const useV2VPath = useV2VGeneration;
     const capabilities = getModelMediaCapabilities(currentModel);
     const requestSource = selectedVeoTool ? selectedVeoSource : generationSources[selectedFamily.id];
     const trimmedPrompt = promptDisabled ? "" : prompt.trim();
@@ -2438,7 +2618,7 @@ export default function VideoStudio({
         alert(validation.message);
         return;
       }
-    } else if (v2vMode) {
+    } else if (useV2VPath) {
       if (!uploadedVideoUrl) {
         alert(copy.errors.uploadVideoFirst);
         return;
@@ -2502,14 +2682,20 @@ export default function VideoStudio({
           )
         : buildReferenceParams(currentModel, workflowMedia);
 
-      if (v2vMode) {
+      if (useV2VPath) {
         // V2V: dedicated processV2V handles single-input tools (e.g. watermark
         // remover) and motion-control models (which take video + image + prompt)
+        const sourceVideoUrl =
+          referenceParams.video_url ??
+          uploadedVideoUrl ??
+          workflowMedia.videoUrls?.[0] ??
+          null;
         const v2vParams = {
           model: selectedModel,
           ...buildSupplementalInputPayload(currentModel, generationParameterValues),
           ...commonParams,
           ...referenceParams,
+          ...(sourceVideoUrl ? { video_url: sourceVideoUrl } : {}),
         };
         if (currentModel?.hasPrompt && trimmedPrompt) {
           v2vParams.prompt = trimmedPrompt;
@@ -2671,6 +2857,7 @@ export default function VideoStudio({
     prompt,
     promptDisabled,
     v2vMode,
+    useV2VGeneration,
     imageMode,
     selectedWorkflowId,
     selectedModel,
@@ -2702,6 +2889,72 @@ export default function VideoStudio({
     onGenerationEnd,
     onGenerationError,
     onGenerationStart,
+  ]);
+
+  const firedAutoGenerateTokenRef = useRef(null);
+  useEffect(() => {
+    if (!autoGenerateToken) return;
+    if (firedAutoGenerateTokenRef.current === autoGenerateToken) return;
+    const trimmedInitial = typeof initialPrompt === "string" ? initialPrompt.trim() : "";
+    if (!trimmedInitial || prompt.trim() !== trimmedInitial) return;
+    // Same early returns as handleGenerate. A text handoff must not alert when the
+    // current mode still needs media, a workflow, or a continuation source.
+    if (mediaUploading || workflowUploadSlotRef.current) return;
+    const currentModel = getCurrentModel();
+    const trimmedPrompt = promptDisabled ? "" : prompt.trim();
+    if (!trimmedPrompt) return;
+    const capabilities = getModelMediaCapabilities(currentModel);
+    if (!selectedWorkflowId && uploadedVideoUrls.length > 0 && capabilities.video.maxItems === 0) return;
+    if (!selectedWorkflowId && uploadedImageUrls.length > 0 && capabilities.image.maxItems === 0) return;
+    if (!selectedWorkflowId && uploadedAudioUrls.length > 0 && capabilities.audio.maxItems === 0) return;
+    if ((currentModel?.promptRequired || veoContinuation?.promptRequired) && !trimmedPrompt) return;
+    if (selectedWorkflowId) {
+      const validation = validateVideoWorkflowMedia(
+        selectedWorkflowId,
+        activeWorkflowMediaDraft || {},
+        currentModel,
+      );
+      if (!validation.valid) return;
+    } else if (useV2VGeneration) {
+      if (!uploadedVideoUrl) return;
+      if (currentModel?.imageField && !currentModel?.imageOptional && !uploadedImageUrl) return;
+    } else if (currentModel?.requiresRequestId) {
+      const requestSource = selectedVeoTool ? selectedVeoSource : generationSources[selectedFamily.id];
+      if (
+        !requestSource?.requestId ||
+        (selectedFamily.id === "seedance-2" &&
+          !isContinuationSourceModel(currentModel, requestSource.modelId))
+      ) {
+        return;
+      }
+    } else if (imageMode) {
+      const requiresImage = currentModel?.imageField && !currentModel?.imageOptional;
+      if (requiresImage && uploadedImageUrls.length === 0) return;
+    }
+    firedAutoGenerateTokenRef.current = autoGenerateToken;
+    void handleGenerate();
+  }, [
+    activeWorkflowMediaDraft,
+    autoGenerateToken,
+    generationSources,
+    getCurrentModel,
+    handleGenerate,
+    imageMode,
+    initialPrompt,
+    mediaUploading,
+    prompt,
+    promptDisabled,
+    selectedFamily,
+    selectedVeoSource,
+    selectedVeoTool,
+    selectedWorkflowId,
+    uploadedAudioUrls,
+    uploadedImageUrl,
+    uploadedImageUrls,
+    uploadedVideoUrl,
+    uploadedVideoUrls,
+    useV2VGeneration,
+    veoContinuation,
   ]);
 
   // ── reset to prompt bar ───────────────────────────────────────────────────
@@ -2741,6 +2994,82 @@ export default function VideoStudio({
     applyUserSelectedVariant(target, "t2v", family);
     setTimeout(() => textareaRef.current?.focus(), 50);
   }, [applyUserSelectedVariant, resetToPromptBar]);
+
+  const resolveEditVideoWorkflowSelection = useCallback(() => {
+    for (const workflowFamily of videoWorkflowCatalog.familyById.values()) {
+      const workflow = workflowFamily.workflowById.get("edit_video");
+      if (!workflow?.variants?.length) continue;
+      const family = workflowFamily.family;
+      const seedVariant = workflow.variants[0];
+      const variant =
+        resolveVideoWorkflowVariant(family.id, "edit_video", seedVariant.model.id) ||
+        seedVariant;
+      return { family, workflowId: "edit_video", variant };
+    }
+    return null;
+  }, []);
+
+  const beginEditVideoFromEntry = useCallback(
+    (entry) => {
+      if (!entry?.url) return;
+      setOutputPreview(null);
+      resetToPromptBar();
+      setPrompt("");
+      setUploadedImageUrls([]);
+      setUploadedEndImageUrl(null);
+      setUploadedVideoUrls([]);
+      setUploadedAudioUrls([]);
+
+      const editSelection = resolveEditVideoWorkflowSelection();
+      if (!editSelection) {
+        applyReferenceUrls("video", [entry.url]);
+        setTimeout(() => textareaRef.current?.focus(), 50);
+        return;
+      }
+
+      const { family, workflowId, variant } = editSelection;
+      applyUserSelectedVariant(variant, variant.mode, family, workflowId);
+
+      const draftKey = getVideoWorkflowDraftKey(family.id, workflowId);
+      const slots = getVideoWorkflowMediaSlots(variant.model, workflowId);
+      const videoSlot = slots.find((slot) => slot.mediaType === "video");
+      if (videoSlot && draftKey) {
+        setWorkflowMediaDrafts((drafts) => {
+          const activeDraft = projectVideoWorkflowMedia(
+            variant.model,
+            workflowId,
+            drafts[draftKey] || {},
+          );
+          return appendVideoWorkflowMedia(
+            drafts,
+            draftKey,
+            videoSlot,
+            [entry.url],
+            activeDraft,
+          );
+        });
+      } else {
+        setUploadedVideoUrls([entry.url]);
+      }
+
+      setTimeout(() => textareaRef.current?.focus(), 50);
+    },
+    [
+      applyReferenceUrls,
+      applyUserSelectedVariant,
+      resetToPromptBar,
+      resolveEditVideoWorkflowSelection,
+    ],
+  );
+
+  const openOutputPreview = useCallback((entry) => {
+    if (!entry?.url) return;
+    setOutputPreview({
+      url: entry.url,
+      prompt: entry.prompt || "",
+      entry,
+    });
+  }, []);
 
   // ── derived UI values ────────────────────────────────────────────────────
   const currentModelObj = selectedVariant?.model;
@@ -2792,12 +3121,13 @@ export default function VideoStudio({
         ? currentModelObj?.promptRequired
           ? copy.placeholders.motion
           : copy.placeholders.motionOptional
-        : v2vMode
+        : useV2VGeneration
           ? currentModelObj?.imageField
             ? currentModelObj?.promptRequired
               ? copy.placeholders.motion
               : copy.placeholders.motionOptional
-            : copy.placeholders.videoReadyRemoveWatermark
+            : getVideoToolPresentation(currentModelObj).uploadTitle ||
+              copy.placeholders.uploadSourceVideo
           : imageMode
             ? currentModelObj?.promptRequired
               ? copy.placeholders.motionOrEffect
@@ -2812,6 +3142,47 @@ export default function VideoStudio({
     activeVideoJobs > 0
       ? copy.jobStatus?.describeNext ?? "Describe your next video…"
       : promptPlaceholder;
+
+  const v2vToolPresentation =
+    useV2VGeneration && currentModelObj ? getVideoToolPresentation(currentModelObj) : null;
+  const composerToolGuidance =
+    promptDisabled && v2vToolPresentation?.summary ? v2vToolPresentation.summary : null;
+  const inlineLanguageParameter = supplementalInputs.find(({ key }) => key === "language");
+  const inlineAspectRatioParameter = supplementalInputs.find(({ key }) => key === "aspect_ratio");
+  const inlineHeyGenParameterKeys = new Set(
+    [inlineLanguageParameter?.key, inlineAspectRatioParameter?.key].filter(Boolean),
+  );
+  const footerParameterInputs = inlineHeyGenParameterKeys.size
+    ? supplementalInputs.filter(({ key }) => !inlineHeyGenParameterKeys.has(key))
+    : supplementalInputs;
+
+  const renderInlineParameterSelect = (parameter) => (
+    <div key={parameter.key} className="relative shrink-0 max-w-[min(100%,240px)]">
+      <label className="sr-only">{parameter.schema.title || parameter.key}</label>
+      <select
+        className="h-[30px] w-full max-w-[240px] rounded-lg border border-[color:var(--ogi-border,rgba(255,255,255,0.08))] bg-[color:var(--ogi-control,rgba(22,22,26,0.6))] px-2.5 text-[11px] font-semibold text-[color:var(--ogi-fg,#fff)] outline-none focus-visible:border-[color:var(--ogi-accent-ring,rgba(34,211,238,0.45))]"
+        value={
+          modelParameterValues[parameter.key] ??
+          parameter.schema.default ??
+          parameter.schema.enum?.[0] ??
+          ""
+        }
+        onChange={(event) => handleModelParameterChange(parameter.key, event.target.value)}
+      >
+        {(parameter.schema.enum || []).map((option) => (
+          <option key={String(option)} value={String(option)}>
+            {parameter.schema.optionLabels?.[option] || String(option)}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+
+  const v2vNeedsSourceVideo =
+    useV2VGeneration &&
+    !selectedWorkflowId &&
+    videoUploadLimit > 0 &&
+    uploadedVideoUrls.length === 0;
 
   const activeJobsLabel =
     activeVideoJobs === 1
@@ -2879,7 +3250,7 @@ export default function VideoStudio({
                 <div
                   key={entry.id || idx}
                   className="relative group rounded-lg overflow-hidden border border-white/10 bg-[#0a0a0a] shadow-xl hover:border-primary/50 transition-all duration-300 flex flex-col cursor-pointer"
-                  onClick={() => entry.url && setFullscreenUrl(entry.url)}
+                  onClick={() => entry.url && openOutputPreview(entry)}
                 >
                   <video
                     src={entry.url}
@@ -2901,6 +3272,20 @@ export default function VideoStudio({
                       prompt={entry.prompt}
                       onCopyError={onGenerationError}
                     />
+                    <button
+                      type="button"
+                      title={copy.gallery.editWithPrompt}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        beginEditVideoFromEntry(entry);
+                      }}
+                      className="p-2 bg-black/60 backdrop-blur-md rounded-full text-white hover:bg-[#22d3ee] hover:text-black transition-all border border-white/10"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                        <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                      </svg>
+                    </button>
                     <button
                       type="button"
                       title={copy.gallery.download}
@@ -2954,6 +3339,11 @@ export default function VideoStudio({
                     prompt={entry.prompt}
                     onCopyError={onGenerationError}
                     actions={[
+                      {
+                        kind: "edit",
+                        label: copy.gallery.editWithPrompt,
+                        onSelect: () => beginEditVideoFromEntry(entry),
+                      },
                       {
                         kind: "download",
                         label: copy.gallery.download,
@@ -3132,7 +3522,25 @@ export default function VideoStudio({
                 : "AI credits"
           }
           attachControl={
-            canUploadImageReference && uploadedImageUrls.length < imageUploadLimit ? (
+            useV2VGeneration &&
+            videoUploadLimit > 0 &&
+            uploadedVideoUrls.length < videoUploadLimit ? (
+              <ReferenceUploadButton
+                copy={copy}
+                inputRef={videoFileInputRef}
+                accept="video/*"
+                multiple={videoUploadLimit - uploadedVideoUrls.length > 1}
+                onChange={handleVideoFileChange}
+                onClick={() => videoFileInputRef.current?.click()}
+                title={
+                  v2vToolPresentation?.uploadTitle ||
+                  `Upload up to ${videoUploadLimit} reference videos`
+                }
+                uploading={videoUploading}
+                progress={videoProgress}
+                type="video"
+              />
+            ) : canUploadImageReference && uploadedImageUrls.length < imageUploadLimit ? (
               <ReferenceUploadButton
                 copy={copy}
                 inputRef={imageFileInputRef}
@@ -3179,6 +3587,7 @@ export default function VideoStudio({
           generateDisabled={
             generating ||
             mediaUploading ||
+            v2vNeedsSourceVideo ||
             (selectedTool?.group === "continueGenerated" && !hasContinuationSource) ||
             (selectedVeoTool && !selectedVeoSource)
           }
@@ -3348,7 +3757,9 @@ export default function VideoStudio({
                 />
               )}
 
-              {showEndImageUpload && !uploadedEndImageUrl && (
+              {showEndImageUpload &&
+                !uploadedEndImageUrl &&
+                uploadedImageUrls.length > 0 && (
                 <ReferenceUploadButton
                   copy={copy}
                   inputRef={endImageFileInputRef}
@@ -3396,16 +3807,29 @@ export default function VideoStudio({
               )}
             </div>
 
-            {/* Prompt textarea */}
-            <div className="flex-1 flex flex-col gap-1">
-              {!(selectedVeoTool && promptDisabled) && (
-              <PromptTextarea
-                ref={textareaRef}
-                value={prompt}
-                onChange={handlePromptInput}
-                placeholder={composerPlaceholder}
-                disabled={promptDisabled}
-              />
+            {/* Prompt textarea / V2V tool guidance */}
+            <div className="flex-1 flex flex-col gap-2 min-w-0">
+              {composerToolGuidance ? (
+                <p className="text-sm leading-relaxed text-[color:var(--ogi-muted,var(--muted-foreground))]">
+                  {composerToolGuidance}
+                </p>
+              ) : null}
+              {useV2VGeneration &&
+              videoUploadLimit > 0 &&
+              uploadedVideoUrls.length === 0 &&
+              !composerToolGuidance ? (
+                <p className="text-xs text-[color:var(--ogi-muted,var(--muted-foreground))]">
+                  {v2vToolPresentation?.uploadTitle || copy.placeholders.uploadSourceVideo}
+                </p>
+              ) : null}
+              {!(selectedVeoTool && promptDisabled) && !composerToolGuidance && (
+                <PromptTextarea
+                  ref={textareaRef}
+                  value={prompt}
+                  onChange={handlePromptInput}
+                  placeholder={composerPlaceholder}
+                  disabled={promptDisabled}
+                />
               )}
             </div>
           </div>
@@ -3681,13 +4105,25 @@ export default function VideoStudio({
                   copy={groupCopy}
                 />
               ) : (
-                <ModelParameterControls
-                  inputs={supplementalInputs}
-                  values={modelParameterValues}
-                  onChange={handleModelParameterChange}
-                  open={openDropdown === "parameters"}
-                  onToggle={toggleDropdown("parameters")}
-                />
+                <>
+                  {inlineHeyGenParameterKeys.size > 0 && useV2VGeneration ? (
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {inlineLanguageParameter
+                        ? renderInlineParameterSelect(inlineLanguageParameter)
+                        : null}
+                      {inlineAspectRatioParameter
+                        ? renderInlineParameterSelect(inlineAspectRatioParameter)
+                        : null}
+                    </div>
+                  ) : null}
+                  <ModelParameterControls
+                    inputs={footerParameterInputs}
+                    values={modelParameterValues}
+                    onChange={handleModelParameterChange}
+                    open={openDropdown === "parameters"}
+                    onToggle={toggleDropdown("parameters")}
+                  />
+                </>
               )}
 
               {/* Aspect ratio btn */}
@@ -3925,6 +4361,7 @@ export default function VideoStudio({
                 onClick={handleGenerate}
                 disabled={
                   mediaUploading ||
+                  v2vNeedsSourceVideo ||
                   (selectedTool?.group === "continueGenerated" && !hasContinuationSource) ||
                   (selectedVeoTool && !selectedVeoSource)
                 }
@@ -3944,35 +4381,15 @@ export default function VideoStudio({
       </PromptComposer>
       ) : null}
 
-      {/* ── FULLSCREEN VIDEO MODAL ── */}
-      {fullscreenUrl && (
-        <div 
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/95 backdrop-blur-sm animate-fade-in"
-          onClick={() => setFullscreenUrl(null)}
-        >
-          <button
-            type="button"
-            className="absolute top-6 right-6 p-3 bg-white/10 hover:bg-white/20 rounded-full text-white transition-colors border border-white/10"
-            onClick={(e) => {
-              e.stopPropagation();
-              setFullscreenUrl(null);
-            }}
-          >
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="18" y1="6" x2="6" y2="18" />
-              <line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
-          </button>
-          <video 
-            src={fullscreenUrl} 
-            controls 
-            autoPlay 
-            loop 
-            className="max-w-[95vw] max-h-[95vh] rounded-2xl shadow-2xl object-contain animate-scale-up" 
-            onClick={(e) => e.stopPropagation()}
-          />
-        </div>
-      )}
+      <StudioOutputPreviewModal
+        open={Boolean(outputPreview?.url)}
+        mediaType="video"
+        url={outputPreview?.url}
+        prompt={outputPreview?.prompt}
+        copy={copy.fullscreen}
+        onClose={() => setOutputPreview(null)}
+        onEdit={() => beginEditVideoFromEntry(outputPreview?.entry)}
+      />
 
       <DrawModal
         isOpen={isDrawModalOpen}

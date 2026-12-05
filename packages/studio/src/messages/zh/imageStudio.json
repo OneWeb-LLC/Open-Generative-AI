@@ -26,8 +26,19 @@
     "modelsSuffix": "个模型",
     "noModelsFound": "未找到相关模型"
   },
+  "jobStatus": {
+    "rendering": "渲染中",
+    "queued": "排队中",
+    "queuedPosition": "排队中 · 第 {position} 位",
+    "estimatedTime": "预计约 30 秒",
+    "rendersInProgress": "{count} 个渲染进行中",
+    "rendersInProgressPlural": "{count} 个渲染进行中",
+    "failed": "生成失败",
+    "dismiss": "关闭"
+  },
   "gallery": {
     "generatedImageAlt": "生成的图像",
+    "editWithPrompt": "用提示词编辑",
     "download": "下载",
     "delete": "删除",
     "deleteConfirm": "确定要删除这个生成的项目吗？",
@@ -57,12 +68,17 @@
   },
   "errors": {
     "noImageReferenceSupport": "{name} 不支持图像参考。",
+    "noImageEditSupport": "没有可用于编辑的图生图模型。",
     "uploadReferenceFirst": "请先上传一张参考图片。",
     "uploadSwapFaceFirst": "请上传一张换脸图片。",
     "enterPromptFirst": "请输入提示词以生成图像。",
     "generationFailed": "图像生成失败"
   },
   "fullscreen": {
-    "previewAlt": "全屏预览"
+    "previewAlt": "全屏预览",
+    "previewTitle": "图像预览",
+    "editWithPrompt": "用提示词编辑",
+    "close": "关闭",
+    "originalPrompt": "原始提示词"
   }
 }

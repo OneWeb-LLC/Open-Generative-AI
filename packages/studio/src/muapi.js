@@ -1,6 +1,7 @@
 import { getModelById, getVideoModelById, getI2IModelById, getI2VModelById, getV2VModelById, getRecastModelById, getLipSyncModelById, getAudioModelById, getMotionControlModelById } from './models.js';
 import {
     buildVideoToolPayload,
+    resolveHeyGenOutputAspectRatio,
     serializeVideoToolOptions,
 } from './videoToolCapabilities.js';
 import { buildImageSizePayload } from './imageSizing.js';
@@ -22,7 +23,7 @@ import {
 export { PLATFORM_MANAGED_MUAPI_KEY, isPlatformManagedMuapiKey } from './muapiAuth.js';
 export { OWEB_HOSTED_CLIENT_KEY, isOwebHostedClientKey } from './muapiAuth.js';
 
-/** @typedef {{ mode?: 'proxy' | 'direct' | 'vercel-video' | 'comfy-video' | 'oweb-studio', proxyPath?: string, directUpstream?: string }} GenerativeClientConfig */
+/** @typedef {{ mode?: 'proxy' | 'direct' | 'vercel-video' | 'comfy-video' | 'elevenlabs-audio' | 'heygen-v2v' | 'oweb-studio', proxyPath?: string, muapiProxyPath?: string, elevenlabsProxyPath?: string, heygenProxyPath?: string, directUpstream?: string }} GenerativeClientConfig */
 
 /** @type {GenerativeClientConfig} */
 let clientConfig = {
@@ -48,8 +49,10 @@ function getBaseUrl() {
     }
     // vercel-video only overrides T2V/I2V; other studios still use the MuAPI proxy.
     const proxyPath =
-        clientConfig.mode === 'vercel-video'
-            ? '/api'
+        clientConfig.mode === 'vercel-video' ||
+        clientConfig.mode === 'elevenlabs-audio' ||
+        clientConfig.mode === 'heygen-v2v'
+            ? (clientConfig.muapiProxyPath || clientConfig.proxyPath || '/api')
             : clientConfig.mode === 'oweb-studio'
               ? clientConfig.proxyPath || '/api/oweb-studio/generative'
               : clientConfig.proxyPath || '/api';
@@ -66,9 +69,169 @@ function getBaseUrl() {
     }
     return (clientConfig.directUpstream || 'https://api.muapi.ai').replace(/\/$/, '');
 }
+
+export function getMuapiClientBaseUrl() {
+    return getBaseUrl();
+}
+
+function getElevenlabsGatewayBaseUrl() {
+    const path =
+        clientConfig.elevenlabsProxyPath ||
+        (clientConfig.mode === 'elevenlabs-audio' ? clientConfig.proxyPath : null) ||
+        '/api/studio/elevenlabs';
+    return path.replace(/\/$/, '');
+}
+
+function getHeygenGatewayBaseUrl() {
+    const path =
+        clientConfig.heygenProxyPath ||
+        (clientConfig.mode === 'heygen-v2v' ? clientConfig.proxyPath : null) ||
+        '/api/heygen-gateway';
+    return path.replace(/\/$/, '');
+}
+
 const PROXY_WF_BASE = '/api/workflow';
 const FILE_UPLOAD_TIMEOUT_MS = 300_000;
+const FILE_UPLOAD_MAX_TIMEOUT_MS = 3_600_000;
 const FILE_UPLOAD_PENDING_PROGRESS = 99;
+const MUAPI_CDN_PREFIX = 'https://cdn.muapi.ai/';
+/** MuAPI multipart `upload_file` is size-limited; larger files use presigned POST to CDN. */
+const MUAPI_PRESIGNED_UPLOAD_MIN_BYTES = 32 * 1024 * 1024;
+const OWEB_STUDIO_UPLOAD_BINARY_PATH = '/api/studio/ogi/upload-binary';
+const OWEB_STUDIO_BLOB_UPLOAD_PATH = '/api/studio/ogi/blob-upload';
+
+function usesOwebStudioProxy() {
+    if (typeof window === 'undefined') return false;
+    return getBaseUrl().includes('/api/studio/generative');
+}
+
+function getOwebStudioAuthHeaders() {
+    if (typeof window === 'undefined') return null;
+    return window.__owebStudioAuthHeaders ?? null;
+}
+
+async function uploadFileViaOwebBlob(apiKey, file, onProgress) {
+    void apiKey;
+    const authHeaders = getOwebStudioAuthHeaders();
+    if (!authHeaders?.Authorization || !authHeaders['x-org-id']) {
+        throw new Error('Studio auth is not ready. Refresh the page and try again.');
+    }
+
+    const { upload } = await import('@vercel/blob/client');
+    const safeName = (file.name || 'upload.bin').replace(/[^\w.\-()+]/g, '_');
+    const pathname = `studio-uploads/${Date.now()}-${safeName}`;
+
+    const blob = await upload(pathname, file, {
+        access: 'public',
+        handleUploadUrl: OWEB_STUDIO_BLOB_UPLOAD_PATH,
+        headers: {
+            Authorization: authHeaders.Authorization,
+            'x-org-id': authHeaders['x-org-id'],
+        },
+        onUploadProgress: ({ loaded, total }) => {
+            if (!total || !onProgress) return;
+            onProgress(
+                Math.min(Math.round((loaded / total) * 100), FILE_UPLOAD_PENDING_PROGRESS),
+            );
+        },
+    });
+
+    onProgress?.(100);
+    return blob.url;
+}
+
+function uploadTimeoutMs(fileSize) {
+    const assumedBytesPerSecond = 512 * 1024;
+    const estimatedMs = Math.ceil(fileSize / assumedBytesPerSecond) * 1000;
+    return Math.min(Math.max(FILE_UPLOAD_TIMEOUT_MS, estimatedMs), FILE_UPLOAD_MAX_TIMEOUT_MS);
+}
+
+function xhrGetJson(url, apiKey, timeoutMs = 60_000) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', url);
+        if (apiKey && !isPlatformManagedMuapiKey(apiKey) && !isOwebHostedClientKey(apiKey)) {
+            xhr.setRequestHeader('x-api-key', apiKey);
+        }
+        xhr.timeout = timeoutMs;
+        xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+                try {
+                    resolve(JSON.parse(xhr.responseText));
+                } catch (e) {
+                    reject(new Error('Failed to parse upload URL response'));
+                }
+                return;
+            }
+            let detail = xhr.statusText;
+            try {
+                const errObj = JSON.parse(xhr.responseText);
+                detail = errObj.detail || errObj.error || detail;
+            } catch (e) {
+                // ignore
+            }
+            notifyAuthRequired(xhr.status, detail);
+            reject(new Error(`Failed to prepare upload: ${xhr.status} - ${detail}`));
+        };
+        xhr.onerror = () => reject(new Error('Network error while preparing upload'));
+        xhr.ontimeout = () => reject(new Error('Timed out while preparing upload'));
+        xhr.send();
+    });
+}
+
+function uploadFileViaPresignedPost(apiKey, file, onProgress) {
+    const signUrl = `${getBaseUrl()}/app/get_file_upload_url?${new URLSearchParams({
+        filename: file.name,
+    })}`;
+    return xhrGetJson(signUrl, apiKey).then((signData) => {
+        const postUrl = signData.url;
+        const fields = signData.fields || {};
+        if (!postUrl || !fields.key) {
+            throw new Error('Upload service returned an invalid presigned payload');
+        }
+
+        return new Promise((resolve, reject) => {
+            const formData = new FormData();
+            for (const [key, value] of Object.entries(fields)) {
+                formData.append(key, value);
+            }
+            formData.append('file', file);
+
+            const proxyUpload = usesOwebStudioProxy();
+            if (proxyUpload) {
+                formData.append('x-proxy-target-url', postUrl);
+            }
+
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', proxyUpload ? OWEB_STUDIO_UPLOAD_BINARY_PATH : postUrl);
+            xhr.timeout = uploadTimeoutMs(file.size);
+
+            if (onProgress) {
+                xhr.upload.onprogress = (event) => {
+                    if (event.lengthComputable) {
+                        const percentComplete = Math.min(
+                            Math.round((event.loaded / event.total) * 100),
+                            FILE_UPLOAD_PENDING_PROGRESS,
+                        );
+                        onProgress(percentComplete);
+                    }
+                };
+            }
+
+            xhr.onload = () => {
+                if (xhr.status >= 200 && xhr.status < 300) {
+                    onProgress?.(100);
+                    resolve(`${MUAPI_CDN_PREFIX}${fields.key}`);
+                    return;
+                }
+                reject(new Error(`Large file upload failed: ${xhr.status} - ${xhr.statusText}`));
+            };
+            xhr.onerror = () => reject(new Error('Network error during large file upload'));
+            xhr.ontimeout = () => reject(new Error('Large file upload timed out. Please try again.'));
+            xhr.send(formData);
+        });
+    });
+}
 
 function notifyAuthRequired(status, detail) {
     if (typeof window === 'undefined') return;
@@ -145,19 +308,37 @@ async function generateViaComfyRunpod(apiKey, params, { imageMode = false } = {}
         body: JSON.stringify(payload),
     });
 
-    if (!response.ok) {
-        const errText = await response.text();
+    const readComfyError = async (res) => {
+        const errText = await res.text();
         let detail = errText.slice(0, 240);
         try {
             const parsed = JSON.parse(errText);
             if (parsed.message) detail = parsed.message;
         } catch {
-            /* keep slice */
+            if (res.status === 504) detail = 'The server timed out waiting for the video.';
         }
-        throw new Error(`Comfy RunPod video failed: ${response.status} - ${detail}`);
-    }
+        return new Error(`Comfy RunPod video failed: ${res.status} - ${detail}`);
+    };
 
-    const data = await response.json();
+    if (!response.ok) throw await readComfyError(response);
+
+    let data = await response.json();
+    // The server submits the job and returns a job id; poll until the clip is ready
+    // (Wan 14B clips take several minutes, longer than one request may stay open).
+    if (data.jobId && !data.url) {
+        const deadline = Date.now() + 30 * 60 * 1000;
+        while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 5000));
+            const poll = await fetch(`${base}/video?jobId=${encodeURIComponent(data.jobId)}`);
+            if (!poll.ok) throw await readComfyError(poll);
+            const next = await poll.json();
+            if (next.status === 'completed' && next.url) {
+                data = { ...data, ...next };
+                break;
+            }
+        }
+        if (!data.url) throw new Error('Comfy RunPod video failed: timed out after 30 minutes');
+    }
     // Keep the server-returned URL (often Vercel Blob) in history — blob: object URLs die on refresh.
     const playableUrl = data.url;
     return {
@@ -243,15 +424,24 @@ async function generateViaVercelGateway(apiKey, params, { imageMode = false } = 
 
 async function submitAndPoll(endpoint, payload, key, onRequestId, maxAttempts = 60) {
     const url = `${getBaseUrl()}/api/v1/${endpoint}`;
-    const response = await fetch(url, {
+    const init = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...muapiKeyHeaders(key) },
         body: JSON.stringify(payload)
-    });
+    };
+    let response = await fetch(url, init);
+    // A warm auth check can 401, or 503 with auth_unavailable, before MuAPI
+    // accepts the job. Other 503s may already have started work, so don't resubmit.
+    if (response.status === 401 || response.status === 503) {
+        const preview = await response.clone().text();
+        if (response.status === 401 || preview.includes('auth_unavailable')) {
+            response = await fetch(url, init);
+        }
+    }
     if (!response.ok) {
         const errText = await response.text();
         notifyAuthRequired(response.status, errText);
-        throw new Error(`API Request Failed: ${response.status} ${response.statusText} - ${errText.slice(0, 100)}`);
+        throw new Error(`API Request Failed: ${response.status} ${response.statusText} - ${errText.slice(0, 800)}`);
     }
     const submitData = await response.json();
     const requestId = submitData.request_id || submitData.id;
@@ -336,6 +526,9 @@ export async function generateVideo(apiKey, params) {
     if (clientConfig.mode === 'vercel-video') {
         return generateViaVercelGateway(apiKey, params, { imageMode: false });
     }
+    if (getV2VModelById(params.model)) {
+        return processV2V(apiKey, params);
+    }
     const modelInfo = getVideoModelById(params.model);
     const endpoint = modelInfo?.endpoint || params.model;
     const mediaCapabilities = getModelMediaCapabilities(modelInfo);
@@ -401,12 +594,111 @@ export async function generateMarketingStudioAd(apiKey, params) {
     return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
+const HEYGEN_TRANSLATE_MODEL_ID = 'heygen-video-translate';
+const AUTOCROP_MAX_SEGMENT_SECONDS = 86400;
+
+function stripHeyGenClientOnlyFields(payload) {
+    if (!payload || typeof payload !== 'object') return payload;
+    delete payload.aspect_ratio;
+    return payload;
+}
+
+async function reframeVideoWithAutocrop(apiKey, videoUrl, aspectRatio, onRequestId) {
+    const payload = {
+        video_url: videoUrl,
+        aspect_ratio: aspectRatio,
+        start_time: 0,
+        end_time: AUTOCROP_MAX_SEGMENT_SECONDS,
+    };
+    return submitAndPoll('autocrop', payload, apiKey, onRequestId, 900);
+}
+
+async function finalizeHeyGenTranslateResult(apiKey, params, translateResult) {
+    const reframeAspect = resolveHeyGenOutputAspectRatio(params);
+    if (!reframeAspect || !translateResult?.url) {
+        return translateResult;
+    }
+    const reframed = await reframeVideoWithAutocrop(
+        apiKey,
+        translateResult.url,
+        reframeAspect,
+        params.onRequestId,
+    );
+    const outputUrl = reframed?.url || extractGenerationOutputUrl(reframed);
+    if (!outputUrl) {
+        throw new Error('Autocrop reframe completed but returned no video URL.');
+    }
+    return {
+        ...translateResult,
+        url: outputUrl,
+        request_id: reframed?.request_id || reframed?.id || translateResult.request_id,
+        metadata: {
+            ...(translateResult.metadata || {}),
+            reframe: {
+                tool: 'autocrop',
+                aspect_ratio: reframeAspect,
+            },
+        },
+    };
+}
+
+async function processV2VViaHeygenGateway(apiKey, params) {
+    const modelId = params.model;
+    if (modelId !== 'heygen-video-translate') {
+        throw new Error(
+            'HeyGen gateway only supports Video Translate. Switch to MuAPI for other video tools.',
+        );
+    }
+    const modelInfo = getV2VModelById(modelId);
+    const payload = stripHeyGenClientOnlyFields({
+        ...buildSupplementalInputPayload(modelInfo, params),
+        ...buildVideoToolPayload(modelInfo, params),
+        ...mapReferenceParams(modelInfo, params),
+    });
+    const response = await fetch(`${getHeygenGatewayBaseUrl()}/v2v`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            ...muapiKeyHeaders(apiKey),
+        },
+        body: JSON.stringify({ modelId, params: payload }),
+    });
+    if (!response.ok) {
+        const errText = await response.text();
+        notifyAuthRequired(response.status, errText);
+        let detail = errText.slice(0, 240);
+        try {
+            const parsed = JSON.parse(errText);
+            if (parsed.message) detail = parsed.message;
+        } catch {
+            /* keep slice */
+        }
+        throw new Error(`HeyGen video translate failed: ${response.status} - ${detail}`);
+    }
+    const data = await response.json();
+    if (!data?.url) {
+        throw new Error('HeyGen gateway returned no video URL');
+    }
+    const requestId = data.request_id || data.id;
+    if (params.onRequestId && requestId) params.onRequestId(requestId);
+    const translateResult = {
+        url: data.url,
+        request_id: requestId,
+        metadata: data.metadata,
+        cost: data.cost ?? null,
+    };
+    return finalizeHeyGenTranslateResult(apiKey, params, translateResult);
+}
+
 export async function processV2V(apiKey, params) {
     if (clientConfig.mode === 'comfy-video') {
         throw new Error('Video tools (V2V) are not available with ComfyUI on RunPod. Switch to MuAPI.');
     }
     if (clientConfig.mode === 'vercel-video') {
         throw new Error('Video tools (V2V) are not available with the Vercel AI Gateway provider. Switch to MuAPI.');
+    }
+    if (clientConfig.mode === 'heygen-v2v') {
+        return processV2VViaHeygenGateway(apiKey, params);
     }
     const modelInfo = getV2VModelById(params.model);
     const endpoint = modelInfo?.endpoint || params.model;
@@ -427,7 +719,18 @@ export async function processV2V(apiKey, params) {
         }
     }
     payload = includeRequiredArrayDefaults(modelInfo, payload);
-    return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
+    const videoField = modelInfo?.videoField || 'video_url';
+    if (!payload[videoField] && !payload.video_url) {
+        throw new Error('Upload a source video before generating.');
+    }
+    if (modelInfo?.id === HEYGEN_TRANSLATE_MODEL_ID) {
+        stripHeyGenClientOnlyFields(payload);
+    }
+    const translateResult = await submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
+    if (modelInfo?.id === HEYGEN_TRANSLATE_MODEL_ID) {
+        return finalizeHeyGenTranslateResult(apiKey, params, translateResult);
+    }
+    return translateResult;
 }
 
 export async function estimateVideoCost(apiKey, params, options = {}, signal) {
@@ -503,6 +806,35 @@ export async function estimateVideoCost(apiKey, params, options = {}, signal) {
 export { buildGenerationMetadata, formatGenerationCostLabel } from './utils/generationMetadata.js';
 
 export async function estimateV2VCost(apiKey, params, signal) {
+    if (clientConfig.mode === 'heygen-v2v') {
+        const modelId = params?.model;
+        if (modelId !== 'heygen-video-translate') {
+            throw new Error('Select HeyGen Video Translate to estimate cost.');
+        }
+        const payload = buildVideoToolPayload(getV2VModelById(modelId), params);
+        const response = await fetch(`${getHeygenGatewayBaseUrl()}/estimate-cost`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                ...muapiKeyHeaders(apiKey),
+            },
+            body: JSON.stringify({ modelId, params: payload }),
+            signal,
+        });
+        if (!response.ok) {
+            const errText = await response.text();
+            throw new Error(`Cost estimate failed: ${response.status} ${errText.slice(0, 120)}`);
+        }
+        const data = await response.json();
+        if (typeof data?.cost !== 'number' || !Number.isFinite(data.cost)) {
+            throw new Error('Cost estimate returned an invalid cost.');
+        }
+        return {
+            cost: data.cost,
+            currency: String(data.currency || 'USD').toUpperCase(),
+        };
+    }
+
     const modelInfo = getV2VModelById(params?.model);
     const endpoint = modelInfo?.endpoint || params?.model;
     if (!endpoint) {
@@ -625,8 +957,125 @@ export async function processLipSync(apiKey, params) {
     return submitAndPoll(endpoint, payload, apiKey, params.onRequestId, 900);
 }
 
+export async function estimateAudioCost(apiKey, params, signal) {
+    if (clientConfig.mode === 'elevenlabs-audio') {
+        const modelId = params?._modelId || params?.model;
+        if (!modelId || !String(modelId).startsWith('elevenlabs-')) {
+            throw new Error('Select an ElevenLabs audio model to estimate cost.');
+        }
+        const payload = {};
+        const skipKeys = ['_modelId', 'onRequestId', 'model'];
+        for (const key in params || {}) {
+            if (!skipKeys.includes(key) && params[key] !== undefined && params[key] !== null) {
+                payload[key] = params[key];
+            }
+        }
+        const response = await fetch(`${getElevenlabsGatewayBaseUrl()}/estimate-cost`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                ...muapiKeyHeaders(apiKey),
+            },
+            body: JSON.stringify({ modelId, params: payload }),
+            signal,
+        });
+        if (!response.ok) {
+            const errText = await response.text();
+            throw new Error(`Cost estimate failed: ${response.status} ${errText.slice(0, 120)}`);
+        }
+        const data = await response.json();
+        if (typeof data?.cost !== 'number' || !Number.isFinite(data.cost)) {
+            throw new Error('Cost estimate returned an invalid cost.');
+        }
+        return {
+            cost: data.cost,
+            currency: String(data.currency || 'USD').toUpperCase(),
+        };
+    }
+
+    const modelId = params?._modelId || params?.model;
+    const modelInfo = getAudioModelById(modelId);
+    const endpoint = modelInfo?.endpoint || modelId;
+    if (!endpoint) {
+        throw new Error('An audio model is required to estimate cost.');
+    }
+
+    const payload = {};
+    const skipKeys = ['_modelId', 'onRequestId', 'model'];
+    for (const key in params || {}) {
+        if (!skipKeys.includes(key) && params[key] !== undefined && params[key] !== null) {
+            payload[key] = params[key];
+        }
+    }
+
+    const response = await fetch(`${getBaseUrl()}/api/v1/models/${endpoint}/estimate-cost`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            ...muapiKeyHeaders(apiKey),
+        },
+        body: JSON.stringify(payload),
+        signal,
+    });
+
+    if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`Cost estimate failed: ${response.status} ${errText.slice(0, 120)}`);
+    }
+
+    const data = await response.json();
+    if (typeof data?.cost !== 'number' || !Number.isFinite(data.cost) || data.cost < 0) {
+        throw new Error('Cost estimate returned an invalid cost.');
+    }
+    if (typeof data.currency !== 'string' || !/^[A-Za-z]{3}$/.test(data.currency.trim())) {
+        throw new Error('Cost estimate returned an invalid currency.');
+    }
+
+    return {
+        cost: data.cost,
+        currency: data.currency.trim().toUpperCase(),
+    };
+}
+
+async function generateAudioViaElevenlabsGateway(apiKey, params) {
+    const modelId = params._modelId || params.model;
+    const payload = {};
+    const skipKeys = ['_modelId', 'onRequestId'];
+    for (const key in params) {
+        if (!skipKeys.includes(key) && params[key] !== undefined && params[key] !== null) {
+            payload[key] = params[key];
+        }
+    }
+    const response = await fetch(`${getElevenlabsGatewayBaseUrl()}/generate`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            ...muapiKeyHeaders(apiKey),
+        },
+        body: JSON.stringify({ modelId, params: payload }),
+    });
+    if (!response.ok) {
+        const errText = await response.text();
+        notifyAuthRequired(response.status, errText);
+        throw new Error(`ElevenLabs audio generation failed: ${response.status} ${errText.slice(0, 160)}`);
+    }
+    const data = await response.json();
+    if (!data?.url) {
+        throw new Error('ElevenLabs gateway returned no audio URL');
+    }
+    return {
+        url: data.url,
+        id: data.id || data.request_id,
+        cost: data.cost,
+    };
+}
+
 export async function generateAudio(apiKey, params) {
     const modelId = params._modelId || params.model;
+    if (clientConfig.mode === 'elevenlabs-audio') {
+        return generateAudioViaElevenlabsGateway(apiKey, params);
+    }
+
     const modelInfo = getAudioModelById(modelId);
     const endpoint = modelInfo?.endpoint || modelId;
     const payload = {};
@@ -640,6 +1089,15 @@ export async function generateAudio(apiKey, params) {
 }
 
 export function uploadFile(apiKey, file, onProgress) {
+    if (file.size > MUAPI_PRESIGNED_UPLOAD_MIN_BYTES) {
+        if (usesOwebStudioProxy()) {
+            return uploadFileViaOwebBlob(apiKey, file, onProgress).catch((blobErr) => {
+                console.warn('[muapi] Vercel Blob upload failed, trying MuAPI presigned POST', blobErr);
+                return uploadFileViaPresignedPost(apiKey, file, onProgress);
+            });
+        }
+        return uploadFileViaPresignedPost(apiKey, file, onProgress);
+    }
     return new Promise((resolve, reject) => {
         const url = `${getBaseUrl()}/api/v1/upload_file`;
         const formData = new FormData();
@@ -650,7 +1108,7 @@ export function uploadFile(apiKey, file, onProgress) {
         if (apiKey && !isPlatformManagedMuapiKey(apiKey) && !isOwebHostedClientKey(apiKey)) {
             xhr.setRequestHeader('x-api-key', apiKey);
         }
-        xhr.timeout = FILE_UPLOAD_TIMEOUT_MS;
+        xhr.timeout = uploadTimeoutMs(file.size);
 
         if (onProgress) {
             xhr.upload.onprogress = (event) => {

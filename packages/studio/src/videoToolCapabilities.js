@@ -214,6 +214,51 @@ const KLING_ASPECT_RATIO_TOOL_IDS = new Set([
   "kling-o1-video-edit-fast",
 ]);
 
+/** OWeb + MuAPI CDN upload cap for HeyGen translate sources (matches MuAPI presigned uploads). */
+export const HEYGEN_VIDEO_TRANSLATE_MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
+
+/** Post-translate reframe via MuAPI `autocrop` (HeyGen translate preserves source format). */
+export const HEYGEN_OUTPUT_ASPECT_RATIO_VALUES = Object.freeze([
+  "source",
+  "16:9",
+  "9:16",
+  "1:1",
+  "4:5",
+  "4:3",
+  "3:4",
+]);
+
+const HEYGEN_OUTPUT_ASPECT_RATIO_LABELS = Object.freeze({
+  source: "Same as source",
+  "16:9": "16:9 landscape",
+  "9:16": "9:16 portrait",
+  "1:1": "1:1 square",
+  "4:5": "4:5 portrait",
+  "4:3": "4:3 landscape",
+  "3:4": "3:4 portrait",
+});
+
+export function resolveHeyGenOutputAspectRatio(params = {}) {
+  const raw = params.aspect_ratio ?? params.output_aspect_ratio;
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value || value === "source") return null;
+  return value;
+}
+
+export function getHeyGenOutputAspectRatioOptionLabels() {
+  return { ...HEYGEN_OUTPUT_ASPECT_RATIO_LABELS };
+}
+
+const HEYGEN_VIDEO_TRANSLATE_CONSTRAINTS = Object.freeze({
+  key: "heygen-video-translate",
+  allowedMimeTypes: Object.freeze(["video/mp4", "video/webm", "video/quicktime"]),
+  allowedExtensions: Object.freeze([".mp4", ".webm", ".mov"]),
+  maxBytes: HEYGEN_VIDEO_TRANSLATE_MAX_UPLOAD_BYTES,
+  requirements:
+    "MP4, WebM, or MOV up to 1 GB. Large files upload directly to storage (not through the 50 MB browser gate). Source language is detected automatically.",
+});
+
 const HAPPY_HORSE_VIDEO_CONSTRAINTS = Object.freeze({
   key: "happy-horse-video-edit",
   allowedMimeTypes: Object.freeze(["video/mp4", "video/quicktime"]),
@@ -300,8 +345,9 @@ Object.assign(VIDEO_TOOL_OVERRIDES, {
   "heygen-video-translate": {
     hasPrompt: false,
     operation: "translate",
+    videoConstraints: HEYGEN_VIDEO_TRANSLATE_CONSTRAINTS,
     summary:
-      "Source language is automatic and cannot be configured in this integration. Choose a target language. Voice translation and lip sync are automatic; separate audio and subtitle settings are not available.",
+      "Source language is detected automatically. Choose a target language and optional output aspect ratio. Translation uses voice cloning and lip sync; reframing runs after translate when you pick a ratio other than Same as source.",
     inputs: {
       language: {
         title: "Target language",
@@ -309,6 +355,16 @@ Object.assign(VIDEO_TOOL_OVERRIDES, {
         enum: HEYGEN_TRANSLATION_LANGUAGES,
         default: "Hindi",
         configurable: true,
+      },
+      aspect_ratio: {
+        title: "Output aspect ratio",
+        type: "string",
+        enum: HEYGEN_OUTPUT_ASPECT_RATIO_VALUES,
+        default: "source",
+        configurable: true,
+        optionLabels: HEYGEN_OUTPUT_ASPECT_RATIO_LABELS,
+        description:
+          "HeyGen keeps the source frame during translate. Pick a ratio to autocrop the translated video afterward.",
       },
     },
   },
@@ -556,6 +612,29 @@ function getVideoToolCapabilities(model) {
   };
 }
 
+const DEFAULT_VIDEO_STUDIO_UPLOAD_MAX_BYTES = Object.freeze({
+  image: 10 * 1024 * 1024,
+  video: 50 * 1024 * 1024,
+  audio: 50 * 1024 * 1024,
+});
+
+/** Default cap for v2v source uploads when a tool does not declare videoConstraints. */
+const V2V_DEFAULT_VIDEO_UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
+
+export function getVideoStudioUploadMaxBytes(
+  model,
+  mediaType,
+  { v2vMode = false } = {},
+) {
+  if (mediaType === "image") return DEFAULT_VIDEO_STUDIO_UPLOAD_MAX_BYTES.image;
+  if (mediaType === "audio") return DEFAULT_VIDEO_STUDIO_UPLOAD_MAX_BYTES.audio;
+
+  const constraints = model ? getVideoToolPresentation(model).videoConstraints : null;
+  if (constraints?.maxBytes) return constraints.maxBytes;
+  if (v2vMode) return V2V_DEFAULT_VIDEO_UPLOAD_MAX_BYTES;
+  return DEFAULT_VIDEO_STUDIO_UPLOAD_MAX_BYTES.video;
+}
+
 export function getVideoToolPresentation(model) {
   const capabilities = getVideoToolCapabilities(model);
   if (!capabilities) {
@@ -657,11 +736,30 @@ function getVideoToolPayloadDefaults(model) {
   return { ...(capabilities?.payloadDefaults || {}) };
 }
 
+export function resolveVideoToolSourceUrl(model, params = {}) {
+  const capabilities = getVideoToolCapabilities(model);
+  const videoField = capabilities?.videoField || "video_url";
+  const fromMappedField = params[videoField];
+  if (typeof fromMappedField === "string" && fromMappedField.trim()) {
+    return fromMappedField.trim();
+  }
+  if (typeof params.video_url === "string" && params.video_url.trim()) {
+    return params.video_url.trim();
+  }
+  const list = params.videoUrls ?? params.videos_list;
+  if (Array.isArray(list)) {
+    const first = list.find((entry) => typeof entry === "string" && entry.trim());
+    if (first) return first.trim();
+  }
+  return null;
+}
+
 export function buildVideoToolPayload(model, params = {}) {
   const capabilities = getVideoToolCapabilities(model);
   const videoField = capabilities?.videoField || "video_url";
+  const sourceUrl = resolveVideoToolSourceUrl(model, params);
   const payload = {
-    [videoField]: params.video_url,
+    ...(sourceUrl ? { [videoField]: sourceUrl } : {}),
     ...getVideoToolPayloadDefaults(model),
   };
 
@@ -672,9 +770,19 @@ export function buildVideoToolPayload(model, params = {}) {
     payload.prompt = params.prompt;
   }
 
+  const optionValues = {
+    ...getDefaultVideoToolOptions(model),
+    ...(params.options && typeof params.options === "object" ? params.options : {}),
+  };
+  for (const { key } of getVideoToolOptionDefinitions(model)) {
+    if (Object.hasOwn(params, key) && params[key] !== undefined && params[key] !== null) {
+      optionValues[key] = params[key];
+    }
+  }
+
   return {
     ...payload,
-    ...serializeVideoToolOptions(model, params.options),
+    ...serializeVideoToolOptions(model, optionValues),
   };
 }
 

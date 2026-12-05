@@ -1,4 +1,5 @@
 import { muapiKeyHeaders } from "../muapiAuth.js";
+import { generationPollRetry } from "./pollRetry.js";
 
 const SUCCESS_STATUSES = new Set([
   "completed",
@@ -34,6 +35,18 @@ function createGenerationError(result, requestId) {
   error.requestId = requestId;
   error.generationResult = result;
   return error;
+}
+
+function parsePollFailureBody(detailText) {
+  if (!detailText) return null;
+  try {
+    const parsed = JSON.parse(detailText);
+    if (parsed?.detail && typeof parsed.detail === "object") return parsed.detail;
+    if (parsed && typeof parsed === "object") return parsed;
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 /**
@@ -115,6 +128,7 @@ export async function pollForGenerationResult({
   fetchImpl = fetch,
 }) {
   const pollUrl = `${baseUrl}/api/v1/predictions/${requestId}/result`;
+  let authFailures = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     await wait(interval);
@@ -131,10 +145,26 @@ export async function pollForGenerationResult({
 
     if (!response.ok) {
       const detail = await response.text();
-      const error = new Error(`Poll Failed: ${response.status} - ${detail.slice(0, 100)}`);
+      const failurePayload = parsePollFailureBody(detail);
+      if (failurePayload && typeof failurePayload === "object") {
+        const status = String(failurePayload.status ?? "").toLowerCase();
+        if (FAILURE_STATUSES.has(status)) {
+          throw createGenerationError(failurePayload, requestId);
+        }
+      }
+
+      const error = new Error(`Poll Failed: ${response.status} - ${detail.slice(0, 500)}`);
       error.requestId = requestId;
 
-      if (response.status >= 500 && attempt < maxAttempts) continue;
+      const decision = generationPollRetry({
+        status: response.status,
+        detail,
+        authFailures,
+        attempt,
+        maxAttempts,
+      });
+      authFailures = decision.authFailures;
+      if (decision.retry) continue;
       onAuthRequired?.(response.status, detail);
       throw error;
     }

@@ -1,142 +1,194 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Loader2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  VIDEO_JOB_STATUS,
+  estimateVideoJobProgress,
+  formatVideoEstimatedTimeLabel,
+  isVideoJobFinalizing,
+} from "../utils/videoGenerationJobQueue.js";
 
-function useSimulatedProgress(active) {
-  const [progress, setProgress] = useState(8);
+const LATENT_COLS = 12;
+const LATENT_ROWS = 8;
 
-  useEffect(() => {
-    if (!active) {
-      setProgress(8);
-      return;
+function LatentFieldPreview({ progress, isQueued }) {
+  const cells = useMemo(() => {
+    const list = [];
+    for (let r = 0; r < LATENT_ROWS; r++) {
+      for (let c = 0; c < LATENT_COLS; c++) {
+        list.push({ r, c, i: r * LATENT_COLS + c });
+      }
     }
-    setProgress(8);
-    const interval = window.setInterval(() => {
-      setProgress((prev) => {
-        if (prev >= 92) return prev;
-        const step = prev < 40 ? 3 : prev < 70 ? 2 : 1;
-        return Math.min(92, prev + step);
-      });
-    }, 1400);
-    return () => window.clearInterval(interval);
-  }, [active]);
+    return list;
+  }, []);
 
-  return progress;
+  const sigma = (1.15 - progress / 130).toFixed(2);
+  const settledCount = Math.floor((progress / 100) * cells.length);
+
+  return (
+    <div
+      className="ogi-video-job-latent relative aspect-video w-full overflow-hidden rounded-md bg-black"
+      data-ogi-video-latent-preview
+    >
+      <div className="ogi-video-job-latent-vignette pointer-events-none absolute inset-0 z-[1]" />
+      <div
+        className="pointer-events-none absolute inset-x-0 top-2 z-[3] flex flex-wrap gap-x-3 gap-y-0.5 px-2.5 font-mono text-[9px] tracking-wide text-slate-400/90"
+        aria-hidden
+      >
+        <span>{`latent[${LATENT_COLS}×${LATENT_ROWS}]`}</span>
+        <span>{`σ=${sigma}`}</span>
+        <span>mode=t2v</span>
+      </div>
+      <div
+        className="ogi-video-job-latent-grid absolute inset-2 bottom-3 top-7 z-[2] grid gap-px rounded-sm p-px"
+        style={{
+          gridTemplateColumns: `repeat(${LATENT_COLS}, minmax(0, 1fr))`,
+          gridTemplateRows: `repeat(${LATENT_ROWS}, minmax(0, 1fr))`,
+        }}
+      >
+        {cells.map(({ r, c, i }) => {
+          const settled = i < settledCount;
+          return (
+            <div
+              key={i}
+              className={`ogi-video-job-latent-cell rounded-[1px]${settled ? " ogi-video-job-latent-cell--settled" : ""}${isQueued ? " ogi-video-job-latent-cell--queued" : ""}`}
+              style={{
+                animationDelay: `${((r + c) * 0.06 + (i % 5) * 0.04).toFixed(2)}s`,
+              }}
+            />
+          );
+        })}
+      </div>
+      <div
+        className="ogi-video-job-latent-scan pointer-events-none absolute inset-x-0 top-7 z-[2] h-[45%] overflow-hidden opacity-30"
+        aria-hidden
+      >
+        <div className="ogi-video-job-latent-scan-bar h-[22%] w-full bg-[#22d3ee]" />
+      </div>
+      <div className="absolute inset-x-2.5 bottom-2 z-[4] h-[3px] overflow-hidden rounded-full bg-white/[0.06]">
+        <div
+          className="h-full rounded-full bg-[#22d3ee] transition-[width] duration-500 ease-out"
+          style={{ width: `${progress}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function formatModelLabel(modelId) {
+  if (!modelId || typeof modelId !== "string") return "Video model";
+  return modelId
+    .replace(/[-_]+/g, " ")
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function formatDurationLabel(entry) {
+  if (entry?.duration == null || entry.duration === "") return null;
+  const n = Number(entry.duration);
+  if (Number.isFinite(n)) return `${n}s`;
+  return String(entry.duration);
 }
 
 export function VideoGenerationPendingCard({
   entry,
-  queuePosition,
+  queuePosition = null,
   copy,
   onDelete,
 }) {
-  const isQueued = entry.status === "queued";
-  const isFailed = entry.status === "failed";
-  const isRunning = entry.status === "running";
-  const progress = useSimulatedProgress(isRunning);
+  const jobCopy = copy?.jobStatus ?? {};
+  const isQueued = entry.status === VIDEO_JOB_STATUS.QUEUED;
+  const isFailed = entry.status === VIDEO_JOB_STATUS.FAILED;
+  const isFinalizing = isVideoJobFinalizing(entry);
+  const [progress, setProgress] = useState(() =>
+    estimateVideoJobProgress(entry, queuePosition),
+  );
 
-  const statusCopy = copy.jobStatus ?? {};
+  useEffect(() => {
+    setProgress(estimateVideoJobProgress(entry, queuePosition));
+    if (isFailed) return undefined;
+    const id = window.setInterval(() => {
+      setProgress(estimateVideoJobProgress(entry, queuePosition));
+    }, 400);
+    return () => window.clearInterval(id);
+  }, [entry, queuePosition, isFailed, entry.status, entry.startedAt]);
+
+  const statusLabel = isFailed
+    ? jobCopy.failed ?? "Generation failed"
+    : isQueued
+      ? queuePosition != null
+        ? (jobCopy.queuedPosition ?? "Queued · position {position}").replace(
+            "{position}",
+            String(queuePosition),
+          )
+        : (jobCopy.queued ?? "Queued")
+      : isFinalizing
+        ? (jobCopy.finalizing ?? "Finalizing")
+        : (jobCopy.rendering ?? "Rendering");
+
+  const promptText =
+    entry.prompt?.trim() || copy?.gallery?.noPromptProvided || "No prompt provided";
+  const modelLabel = formatModelLabel(entry.model);
+  const durationLabel = formatDurationLabel(entry);
 
   return (
-    <div
-      className={`relative group rounded-lg overflow-hidden border shadow-xl transition-all duration-300 flex flex-col ${
-        isFailed
-          ? "border-red-500/40 bg-[#140a0a]"
-          : isQueued
-            ? "border-dashed border-[color:var(--ogi-accent-ring,rgba(34,211,238,0.35))] bg-[#0a0a0a]"
-            : "border-white/10 bg-[#0a0a0a] hover:border-primary/40"
-      }`}
-      data-ogi-video-job-status={entry.status}
+    <article
+      className="flex flex-col overflow-hidden rounded-lg border border-white/[0.08] bg-[#050810] shadow-xl"
+      data-ogi-video-pending-card
+      aria-busy={!isFailed && !isQueued ? true : undefined}
     >
-      <div className="relative w-full aspect-video overflow-hidden bg-[#050505]">
-        {isQueued ? (
-          <div className="ogi-video-job-queued absolute inset-0 flex flex-col items-center justify-center gap-3 p-4">
-            <div className="ogi-video-job-queued__icon flex h-12 w-12 items-center justify-center rounded-full border border-white/10 bg-white/[0.04]">
-              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <rect x="3" y="5" width="18" height="4" rx="1" fill="currentColor" className="text-white/25" />
-                <rect x="3" y="11" width="18" height="4" rx="1" fill="currentColor" className="text-white/35" />
-                <rect x="3" y="17" width="18" height="4" rx="1" fill="currentColor" className="text-white/45" />
-              </svg>
-            </div>
-            <p className="text-sm font-semibold text-white/80 text-center">
-              {queuePosition > 1
-                ? (statusCopy.queuedPosition ?? "Queued · position {position}").replace(
-                    "{position}",
-                    String(queuePosition),
-                  )
-                : (statusCopy.queued ?? "Queued")}
-            </p>
-            <div className="flex w-full max-w-[70%] flex-col gap-1.5">
-              <div className="ogi-video-job-shimmer h-2 rounded-full bg-white/[0.06]" />
-              <div className="ogi-video-job-shimmer ogi-video-job-shimmer--delay h-2 w-[82%] rounded-full bg-white/[0.05]" />
-              <div className="ogi-video-job-shimmer ogi-video-job-shimmer--delay-2 h-2 w-[64%] rounded-full bg-white/[0.04]" />
-            </div>
-          </div>
-        ) : isFailed ? (
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-4 text-center">
-            <span className="text-sm font-semibold text-red-300">
-              {statusCopy.failed ?? "Generation failed"}
-            </span>
-            {entry.error ? (
-              <p className="text-xs text-red-200/70 line-clamp-3">{entry.error}</p>
-            ) : null}
-          </div>
-        ) : (
-          <div className="ogi-video-job-render absolute inset-0">
-            <div className="absolute inset-0 bg-gradient-to-b from-[#101820] via-[#06080c] to-[#030303]" />
-            <div className="absolute inset-0 opacity-30 bg-[radial-gradient(ellipse_at_center,rgba(34,211,238,0.12),transparent_65%)]" />
-            <div className="absolute inset-x-[18%] bottom-[22%] top-[30%] rounded-2xl bg-white/[0.03] blur-2xl" />
-            <div
-              className="ogi-video-job-scanline absolute left-0 right-0 h-[2px] bg-[color:var(--ogi-accent,#22d3ee)] shadow-[0_0_18px_var(--ogi-accent,#22d3ee)]"
-              style={{ top: `${Math.max(12, Math.min(88, progress))}%` }}
+      <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] bg-black/80 px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          {!isFailed ? (
+            <span
+              className="inline-block h-2.5 w-2.5 shrink-0 animate-spin rounded-full border-2 border-transparent border-t-[#22d3ee]"
+              aria-hidden
             />
-            <div className="absolute left-3 top-3 flex items-center gap-1.5 rounded-full border border-white/10 bg-black/55 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide text-white/90 backdrop-blur-md">
-              <Loader2 className="size-3 animate-spin text-[color:var(--ogi-accent,#22d3ee)]" />
-              {statusCopy.rendering ?? "Rendering"}
-            </div>
-            <div className="absolute right-3 top-3 rounded-full border border-white/10 bg-black/55 px-2.5 py-1 text-[10px] font-medium text-white/70 backdrop-blur-md">
-              {statusCopy.estimatedTime ?? "Est. ~2 min"}
-            </div>
-            <div className="absolute inset-x-0 bottom-0 h-1 bg-white/[0.06]">
-              <div
-                className="h-full bg-[color:var(--ogi-accent,#22d3ee)] transition-[width] duration-500 ease-out"
-                style={{ width: `${progress}%` }}
-              />
-            </div>
-          </div>
-        )}
+          ) : null}
+          <span className="truncate font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-300">
+            {statusLabel}
+          </span>
+        </div>
+        {!isFailed && !isQueued ? (
+          <span className="shrink-0 font-mono text-[10px] text-slate-500">
+            {formatVideoEstimatedTimeLabel(entry, jobCopy)}
+          </span>
+        ) : null}
       </div>
 
-      <div className="p-3 bg-black/80 backdrop-blur-sm border-t border-white/5 flex-1 flex flex-col justify-between gap-2">
-        <p className="text-white/70 text-xs line-clamp-3 leading-relaxed" title={entry.prompt}>
-          {entry.prompt || copy.gallery?.noPromptProvided || "No prompt provided"}
-        </p>
-        <div className="flex items-center justify-between mt-1 flex-wrap gap-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-[10px] font-bold text-primary px-2 py-0.5 bg-primary/10 rounded border border-primary/20 whitespace-nowrap capitalize">
-              {entry.model?.replace(/-/g, " ") || copy.gallery?.fallbackTitle || "Video"}
-            </span>
-            {entry.duration ? (
-              <span className="text-[10px] text-white/40">{entry.duration}s</span>
-            ) : null}
-            {isRunning ? (
-              <span className="text-[10px] font-mono text-[color:var(--ogi-accent,#22d3ee)]">
-                {progress}%
-              </span>
-            ) : null}
-          </div>
-          {isFailed && onDelete ? (
+      {isFailed ? (
+        <div className="flex flex-col gap-3 px-3 py-4">
+          <p className="text-sm text-red-300/90">{entry.error || statusLabel}</p>
+          {onDelete ? (
             <button
               type="button"
-              className="text-[10px] text-white/50 hover:text-white underline"
-              onClick={() => onDelete()}
+              onClick={onDelete}
+              className="self-start rounded-md border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/10"
             >
-              {statusCopy.dismiss ?? "Dismiss"}
+              {jobCopy.dismiss ?? "Dismiss"}
             </button>
           ) : null}
         </div>
-      </div>
-    </div>
+      ) : (
+        <>
+          <div className="bg-[#030508] p-2">
+            <LatentFieldPreview progress={progress} isQueued={isQueued} />
+          </div>
+          <div className="space-y-2 border-t border-white/[0.06] bg-black/90 px-3 py-2.5">
+            <p className="line-clamp-2 text-sm font-medium leading-snug text-slate-100">
+              {promptText}
+            </p>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="rounded border border-[#22d3ee]/25 bg-[#22d3ee]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#22d3ee]">
+                {modelLabel}
+              </span>
+              {durationLabel ? (
+                <span className="text-slate-500">{durationLabel}</span>
+              ) : null}
+              <span className="font-mono text-[#22d3ee]">{progress}%</span>
+            </div>
+          </div>
+        </>
+      )}
+    </article>
   );
 }

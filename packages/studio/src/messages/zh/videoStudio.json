@@ -63,6 +63,7 @@
     "continuingGeneration": "正在继续上一个 {family} 生成"
   },
   "gallery": {
+    "editWithPrompt": "用提示词编辑",
     "download": "下载",
     "extend": "延长",
     "extendSeedance": "使用 Seedance 2.0 延长功能延长此视频",
@@ -574,5 +575,12 @@
         "description": "描述不希望出现的内容。"
       }
     }
+  },
+  "fullscreen": {
+    "previewAlt": "视频预览",
+    "previewTitle": "视频预览",
+    "editWithPrompt": "用提示词编辑",
+    "close": "关闭",
+    "originalPrompt": "原始提示词"
   }
 }
