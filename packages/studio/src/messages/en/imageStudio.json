@@ -26,8 +26,20 @@
     "modelsSuffix": "models",
     "noModelsFound": "No models found"
   },
+  "jobStatus": {
+    "rendering": "Rendering",
+    "finalizing": "Finalizing",
+    "queued": "Queued",
+    "queuedPosition": "Queued · position {position}",
+    "estimatedTime": "Est. ~30s",
+    "rendersInProgress": "{count} render in progress",
+    "rendersInProgressPlural": "{count} renders in progress",
+    "failed": "Generation failed",
+    "dismiss": "Dismiss"
+  },
   "gallery": {
     "generatedImageAlt": "Generated image",
+    "editWithPrompt": "Edit with prompt",
     "download": "Download",
     "delete": "Delete",
     "deleteConfirm": "Are you sure you want to delete this generated item?",
@@ -57,12 +69,17 @@
   },
   "errors": {
     "noImageReferenceSupport": "{name} does not support image references.",
+    "noImageEditSupport": "No image-to-image model is available for editing.",
     "uploadReferenceFirst": "Please upload a reference image first.",
     "uploadSwapFaceFirst": "Please upload a swap face image.",
     "enterPromptFirst": "Please enter a prompt to generate an image.",
     "generationFailed": "Image generation failed"
   },
   "fullscreen": {
-    "previewAlt": "Fullscreen Preview"
+    "previewAlt": "Fullscreen Preview",
+    "previewTitle": "Image preview",
+    "editWithPrompt": "Edit with prompt",
+    "close": "Close",
+    "originalPrompt": "Original"
   }
 }

@@ -49,5 +49,10 @@
     "heading": "Generation History ({count})",
     "untitled": "Untitled Audio",
     "fallbackModel": "Audio"
+  },
+  "costEstimate": {
+    "unknown": "—",
+    "unavailable": "Cost estimate unavailable for current settings",
+    "ready": "Estimated cost: {amount}"
   }
 }

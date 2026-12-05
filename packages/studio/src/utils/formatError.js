@@ -6,23 +6,34 @@ export function formatErrorMessage(err, fallback = "Generation failed") {
   let message = typeof err === 'string' ? err : (err.message || fallback);
 
   // If message contains JSON payload (e.g. `API Request Failed: 402 Payment Required - {...}`)
-  if (message.includes('{') && message.includes('}')) {
-    try {
-      const jsonStart = message.indexOf('{');
-      const jsonStr = message.slice(jsonStart);
-      const data = JSON.parse(jsonStr);
-      if (data.detail && typeof data.detail === 'string') {
-        return data.detail;
+  if (message.includes('{')) {
+    const jsonStart = message.indexOf('{');
+    const jsonStr = message.slice(jsonStart);
+    let extracted = null;
+    if (jsonStr.includes('}')) {
+      try {
+        const data = JSON.parse(jsonStr);
+        if (data.detail && typeof data.detail === 'string') {
+          extracted = data.detail;
+        } else if (data.error?.message && typeof data.error.message === 'string') {
+          extracted = data.error.message;
+        } else if (data.message && typeof data.message === 'string') {
+          extracted = data.message;
+        }
+      } catch {
+        // Truncated bodies fall through to the detail regex.
       }
-      if (data.error?.message && typeof data.error.message === 'string') {
-        return data.error.message;
-      }
-      if (data.message && typeof data.message === 'string') {
-        return data.message;
-      }
-    } catch {
-      // Ignore JSON parse error
     }
+    // Submit errors used to keep only 100 characters, which cuts the JSON
+    // before it can be parsed. The detail string is still in that fragment.
+    if (!extracted) {
+      const embeddedDetail = message.match(/"detail"\s*:\s*"((?:\\.|[^"\\])*)"/);
+      if (embeddedDetail?.[1]) {
+        extracted = embeddedDetail[1].replace(/\\"/g, '"').replace(/\\n/g, " ");
+      }
+    }
+    // Keep the extracted text so the credit and auth heuristics below still run.
+    if (extracted) message = extracted;
   }
 
   // Handle common HTTP error codes
@@ -37,7 +48,12 @@ export function formatErrorMessage(err, fallback = "Generation failed") {
     return "Vercel AI Gateway auth failed. Set a valid AI_GATEWAY_API_KEY on this Vercel project (not the MuAPI key in Settings).";
   }
   if (message.includes("Comfy RunPod") || message.includes("runpod_not_configured")) {
-    return "Comfy on RunPod failed. Ensure RUNPOD_API_KEY and the Comfy endpoint are set on the server, then retry.";
+    // Show the server's actual reason instead of always blaming the API key.
+    const detail = message.replace(/^.*?Comfy RunPod video failed:\s*\d*\s*-?\s*/, "").trim();
+    if (message.includes("runpod_not_configured") || /RUNPOD_API_KEY/.test(detail)) {
+      return detail || "RUNPOD_API_KEY is not set on the server.";
+    }
+    return detail ? `Comfy on RunPod failed: ${detail}` : "Comfy on RunPod failed. Retry in a moment.";
   }
   if (message.includes('Cannot find module \'undici\'') || message.includes('Failed to download')) {
     return "Video was generated but could not be retrieved from the provider. Retry in a moment or switch to MuAPI (satellite proxy) in Settings.";

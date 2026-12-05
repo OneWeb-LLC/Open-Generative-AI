@@ -36,7 +36,7 @@ const UPSCALE_MODELS = [
 
 // Sample initial image & decomposed layers for demonstration (Seedream Wild Beauty via CDN)
 const DEFAULT_SAMPLE_IMAGE =
-  "https://cdn.muapi.ai/assets/1786019968051_cKRYLHHu.png";
+  "https://static.aiquickdraw.com/tools/example/1786019968051_cKRYLHHu.png";
 
 const DEFAULT_SAMPLE_LAYERS = [
   "https://cdn.muapi.ai/assets/1786021161819_iOe80bNR.webp",
@@ -1153,7 +1153,7 @@ export default function LayersStudio({
   // Load Seedream Wild Beauty 5-Layer Decomposition Example via CDN
   const handleLoadSampleLayers = () => {
     setCurrentImageUrl(
-      "https://cdn.muapi.ai/assets/1786019968051_cKRYLHHu.png",
+      "https://static.aiquickdraw.com/tools/example/1786019968051_cKRYLHHu.png",
     );
     setDecomposedLayers(DEFAULT_SAMPLE_LAYERS);
     setCarouselIndex(0);
@@ -2227,7 +2227,7 @@ export default function LayersStudio({
                   <div className="flex items-center gap-2.5">
                     <div className="relative w-28 h-36 rounded-2xl overflow-hidden bg-zinc-900 flex-shrink-0 shadow-md">
                       <img
-                        src="https://cdn.muapi.ai/assets/1786019968051_cKRYLHHu.png"
+                        src="https://static.aiquickdraw.com/tools/example/1786019968051_cKRYLHHu.png"
                         alt="Seedream original demo"
                         className="w-full h-full object-cover"
                       />
@@ -3981,7 +3981,7 @@ export default function LayersStudio({
                     >
                       <path d="M12 2L14.4 7.6L20 10L14.4 12.4L12 18L9.6 12.4L4 10L9.6 7.6L12 2Z" />
                     </svg>
-                    <span>{copy.footer.separateLayers.replace('{count}', layerCount > 4 ? 12 : 8)}</span>
+                    <span>{copy.footer.separateLayers.replace('{count}', String(layerCount))}</span>
                   </>
                 )}
               </button>

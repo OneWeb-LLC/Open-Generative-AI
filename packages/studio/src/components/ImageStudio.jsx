@@ -1,11 +1,21 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import toast, { Toaster } from "react-hot-toast";
 import { generateImage, generateI2I, uploadFile } from "../muapi.js";
 import { formatErrorMessage } from "../utils/formatError.js";
 import { scopedPersistKey, migrateLegacyPersistKey } from "../persistKey.js";
+import {
+  IMAGE_JOB_STATUS,
+  countActiveImageJobs,
+  getImageJobQueuePosition,
+  isPendingImageJob,
+  patchImageHistoryEntry,
+  stripNonPersistableImageHistory,
+} from "../utils/videoGenerationJobQueue.js";
 import DrawModal from "./DrawModal.jsx";
+import StudioOutputPreviewModal from "./StudioOutputPreviewModal.jsx";
+import { ImageGenerationPendingCard } from "./ImageGenerationPendingCard.jsx";
 import ModelParameterControls from "./ModelParameterControls.jsx";
 import MobileGenerationActions, {
   GenerationCopyButtons,
@@ -37,7 +47,7 @@ import {
 import {
   buildSupplementalInputPayload,
   createModelParameterValues,
-  getSupplementalModelInputs,
+  getPromptSupplementalModelInputs,
 } from "../modelParameters.js";
 import {
   PROMPT_CONTROL_LABEL_CLASS,
@@ -982,6 +992,8 @@ export default function ImageStudio({
   droppedFiles,
   onFilesHandled,
   locale = "en",
+  initialPrompt = null,
+  autoGenerateToken = null,
 }) {
   const copy = resolveCopy(en, zh, locale);
   const router = useRouter();
@@ -1020,7 +1032,7 @@ export default function ImageStudio({
   const [flowOptionsOpen, setFlowOptionsOpen] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [generateError, setGenerateError] = useState(null);
-  const [fullscreenUrl, setFullscreenUrl] = useState(null);
+  const [outputPreview, setOutputPreview] = useState(null);
   const [isDrawModalOpen, setIsDrawModalOpen] = useState(false);
 
   // ── Canvas / history state ──────────────────────────────────────────────
@@ -1031,6 +1043,11 @@ export default function ImageStudio({
 
   // Use prop history if provided, otherwise local
   const history = historyItems ?? localHistory;
+  const activeImageJobs = useMemo(() => countActiveImageJobs(history), [history]);
+
+  const patchLocalHistoryEntry = useCallback((entryId, patch) => {
+    setLocalHistory((prev) => patchImageHistoryEntry(prev, entryId, patch));
+  }, []);
 
   // When historyItems is server-backed (White Label / backfilled sessions),
   // localHistory isn't what's rendered — removal has to go through the
@@ -1088,16 +1105,35 @@ export default function ImageStudio({
         if (data.selectedAr) setSelectedAr(data.selectedAr);
         if (data.selectedQuality) setSelectedQuality(data.selectedQuality);
         if (data.selectedEffect) setSelectedEffect(data.selectedEffect);
-        if (data.prompt) setPrompt(data.prompt);
+        // A chat handoff already on this mount replaces the stored draft below.
+        const handoffPrompt = typeof initialPrompt === "string" ? initialPrompt.trim() : "";
+        if (data.prompt && !handoffPrompt) setPrompt(data.prompt);
         if (data.uploadedImageUrls) setUploadedImageUrls(data.uploadedImageUrls);
         if (data.uploadHistory) setUploadHistory(data.uploadHistory);
         if (data.batchSize) setBatchSize(data.batchSize);
-        if (data.localHistory) setLocalHistory(data.localHistory);
+        if (data.localHistory) {
+          setLocalHistory(stripNonPersistableImageHistory(data.localHistory));
+        }
       }
     } catch (err) {
       console.warn("Failed to load ImageStudio persistence:", err);
     }
   }, []);
+
+  // Declared after the load effect so this setPrompt wins in the same flush.
+  // The ref ignores a repeat of the same text (including Strict Mode's second pass).
+  const appliedInitialPromptRef = useRef(null);
+  useEffect(() => {
+    if (typeof initialPrompt !== "string") return;
+    const nextPrompt = initialPrompt.trim();
+    if (!nextPrompt) return;
+    if (appliedInitialPromptRef.current === nextPrompt) return;
+    appliedInitialPromptRef.current = nextPrompt;
+    setPrompt(nextPrompt);
+    // A text handoff cannot run image-to-image without a reference. Leave a
+    // restored reference session alone; otherwise text-to-image can start.
+    if (uploadedImageUrls.length === 0) setImageMode(false);
+  }, [initialPrompt]);
 
   // ── Adjust height on load ────────────────────────────────────────────────
   // ── Persistence: Save ────────────────────────────────────────────────────
@@ -1116,7 +1152,7 @@ export default function ImageStudio({
           uploadedImageUrls,
           uploadHistory,
           batchSize,
-          localHistory,
+          localHistory: stripNonPersistableImageHistory(localHistory),
         };
         localStorage.setItem(PERSIST_KEY, JSON.stringify(state));
       } catch (err) {
@@ -1220,7 +1256,7 @@ export default function ImageStudio({
   const selectedModelDisplayName = selectedPickerEntry?.name || selectedFamily.name;
   const currentMode = imageMode ? "i2i" : "t2i";
   const selectedVariant = imageModelCatalog.variantById.get(selectedModelId);
-  const supplementalInputs = getSupplementalModelInputs(selectedVariant?.model);
+  const supplementalInputs = getPromptSupplementalModelInputs(selectedVariant?.model);
   const referenceVariant = getImageReferenceVariant(
     imageModelCatalog,
     selectedFamily,
@@ -1317,6 +1353,63 @@ export default function ImageStudio({
     if (target) applySelectedVariant(target, "t2i", family);
   }, [applySelectedVariant]);
 
+  const beginEditFromEntry = useCallback(
+    (entry) => {
+      if (!entry?.url) return;
+      setOutputPreview(null);
+      setPrompt("");
+      setSwapImageUrl(null);
+
+      const selection = selectionRef.current;
+      const family = imageModelCatalog.familyById.get(selection.selectedFamilyId);
+      let target = getImageReferenceVariant(
+        imageModelCatalog,
+        family,
+        selection.selectedModelId,
+      );
+
+      if (!target) {
+        const fallbackEntry = imageModelPickerEntries.find(
+          (pickerEntry) => pickerEntry.variantsByMode.i2i,
+        );
+        if (fallbackEntry?.variantsByMode.i2i) {
+          target = fallbackEntry.variantsByMode.i2i;
+        }
+      }
+
+      if (!target) {
+        toast.error(copy.errors.noImageEditSupport ?? copy.errors.noImageReferenceSupport.replace("{name}", family?.name || "Image Studio"));
+        return;
+      }
+
+      const targetFamily =
+        imageModelCatalog.familyByVariantId.get(target.model.id) || family;
+      const limit = getModelMediaCapabilities(target.model).image.maxItems;
+      setUploadedImageUrls([entry.url].slice(0, limit));
+      const currentMode = selection.imageMode ? "i2i" : "t2i";
+      if (
+        target.model.id !== selection.selectedModelId ||
+        target.mode !== currentMode
+      ) {
+        applySelectedVariant(target, target.mode, targetFamily);
+      } else if (!selection.imageMode) {
+        applySelectedVariant(target, "i2i", targetFamily);
+      }
+
+      setTimeout(() => textareaRef.current?.focus(), 50);
+    },
+    [applySelectedVariant, copy.errors.noImageReferenceSupport, copy.errors.noImageEditSupport],
+  );
+
+  const openOutputPreview = useCallback((entry) => {
+    if (!entry?.url) return;
+    setOutputPreview({
+      url: entry.url,
+      prompt: entry.prompt || "",
+      entry,
+    });
+  }, []);
+
   // ── Model selection ──────────────────────────────────────────────────────
   const handleModelSelect = (pickerEntry, category = "all") => {
     const { family, variantsByMode, defaultVariant } = pickerEntry;
@@ -1337,7 +1430,7 @@ export default function ImageStudio({
         setLocalHistory((prev) => [entry, ...prev.slice(0, 49)]);
       }
       setActiveHistoryIdx(0);
-      setCurrentImageUrl(entry.url);
+      if (entry.url) setCurrentImageUrl(entry.url);
     },
     [historyItems],
   );
@@ -1387,13 +1480,41 @@ export default function ImageStudio({
       }
     }
 
+    const trimmedPrompt = prompt.trim();
+    const jobCount = Math.max(1, Number(batchSize) || 1);
+    const pendingJobs = Array.from({ length: jobCount }, (_, index) => {
+      const jobId = `ij-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 9)}`;
+      return {
+        id: jobId,
+        url: null,
+        status: IMAGE_JOB_STATUS.QUEUED,
+        queuedAt: Date.now(),
+        prompt: trimmedPrompt,
+        model: selectedModelId,
+        aspect_ratio: selectedAr,
+        mode: imageMode ? "i2i" : "t2i",
+        timestamp: new Date().toISOString(),
+      };
+    });
+
+    if (!historyItems) {
+      setLocalHistory((prev) => [...pendingJobs, ...prev].slice(0, 50));
+    }
+    setActiveHistoryIdx(0);
+    setPrompt("");
     onGenerationStart?.();
     setGenerating(true);
     setGenerateError(null);
 
     try {
-      const results = await Promise.all(
-        Array.from({ length: batchSize }).map(async () => {
+      const settled = await Promise.allSettled(
+        pendingJobs.map(async (job) => {
+          patchLocalHistoryEntry(job.id, {
+            status: IMAGE_JOB_STATUS.RUNNING,
+            startedAt: Date.now(),
+          });
+
+          let res;
           if (imageMode) {
             const genParams = {
               model: selectedModelId,
@@ -1406,12 +1527,12 @@ export default function ImageStudio({
               aspect_ratio: selectedAr,
             };
             if (swapImageUrl) genParams.swap_url = swapImageUrl;
-            if (prompt.trim()) genParams.prompt = prompt.trim();
+            if (trimmedPrompt) genParams.prompt = trimmedPrompt;
             if (currentQualityField && selectedQuality) {
               genParams[currentQualityField] = selectedQuality;
             }
             if (showEffectBtn && selectedEffect) genParams.name = selectedEffect;
-            return await generateI2I(apiKey, genParams);
+            res = await generateI2I(apiKey, genParams);
           } else {
             const referenceParams = buildReferenceParams(selectedVariant?.model, {
               imageUrls: uploadedImageUrls,
@@ -1423,39 +1544,74 @@ export default function ImageStudio({
                 modelParameterValues,
               ),
               ...referenceParams,
-              prompt: prompt.trim(),
+              prompt: trimmedPrompt,
               aspect_ratio: selectedAr,
             };
             if (currentQualityField && selectedQuality) {
               genParams[currentQualityField] = selectedQuality;
             }
-            return await generateImage(apiKey, genParams);
+            res = await generateImage(apiKey, genParams);
           }
-        })
-      );
 
-      results.forEach((res) => {
-        if (res && res.url) {
+          if (!res?.url) {
+            throw new Error(copy.errors.generationFailed);
+          }
+
           const entry = {
-            id: res.id || Math.random().toString(36).substring(7),
+            id: res.id || job.id,
             url: res.url,
-            prompt: prompt.trim(),
+            prompt: trimmedPrompt,
             model: selectedModelId,
             aspect_ratio: selectedAr,
+            mode: imageMode ? "i2i" : "t2i",
             timestamp: new Date().toISOString(),
+            status: IMAGE_JOB_STATUS.SUCCEEDED,
           };
-          addToHistory(entry);
+
+          if (historyItems) {
+            addToHistory(entry);
+          } else {
+            patchLocalHistoryEntry(job.id, entry);
+            setCurrentImageUrl(res.url);
+          }
+
           onGenerationComplete?.({
             url: res.url,
             model: selectedModelId,
-            prompt: prompt.trim(),
+            prompt: trimmedPrompt,
             type: "image",
           });
+        }),
+      );
+
+      const failures = settled.filter((result) => result.status === "rejected");
+      for (let i = 0; i < settled.length; i++) {
+        const result = settled[i];
+        if (result.status !== "rejected") continue;
+        const job = pendingJobs[i];
+        const errMsg = formatErrorMessage(result.reason, copy.errors.generationFailed);
+        console.error("[ImageStudio] Generation job failed:", result.reason);
+        if (!historyItems) {
+          patchLocalHistoryEntry(job.id, {
+            status: IMAGE_JOB_STATUS.FAILED,
+            error: errMsg,
+          });
         }
-      });
+      }
+
+      if (failures.length > 0) {
+        const errMsg = formatErrorMessage(
+          failures[0].reason,
+          copy.errors.generationFailed,
+        );
+        setGenerateError(errMsg);
+        if (onGenerationError) onGenerationError(errMsg);
+        else toast.error(errMsg);
+      }
     } catch (e) {
       console.error("[ImageStudio] Generation failed:", e);
       const errMsg = formatErrorMessage(e, copy.errors.generationFailed);
+      setGenerateError(errMsg);
       if (onGenerationError) onGenerationError(errMsg);
       else toast.error(errMsg);
     } finally {
@@ -1463,6 +1619,37 @@ export default function ImageStudio({
       onGenerationEnd?.();
     }
   };
+
+  const firedAutoGenerateTokenRef = useRef(null);
+  useEffect(() => {
+    if (!autoGenerateToken) return;
+    if (generating) return;
+    if (firedAutoGenerateTokenRef.current === autoGenerateToken) return;
+    const trimmedInitial = typeof initialPrompt === "string" ? initialPrompt.trim() : "";
+    if (!trimmedInitial || prompt.trim() !== trimmedInitial) return;
+    if (!selectedVariant?.model) return;
+    // handleGenerate alerts and returns when these inputs are missing. Do not
+    // consume the token until a call would queue a job.
+    if (imageMode) {
+      if (uploadedImageUrls.length === 0) return;
+      if (getI2IModelById(selectedModelId)?.swapField && !swapImageUrl) return;
+    } else {
+      const imageCapability = getModelMediaCapabilities(selectedVariant?.model).image;
+      if (uploadedImageUrls.length > 0 && imageCapability.maxItems === 0) return;
+    }
+    firedAutoGenerateTokenRef.current = autoGenerateToken;
+    void handleGenerate();
+  }, [
+    autoGenerateToken,
+    generating,
+    imageMode,
+    initialPrompt,
+    prompt,
+    selectedModelId,
+    selectedVariant,
+    swapImageUrl,
+    uploadedImageUrls,
+  ]);
 
   const placeholderText =
     uploadedImageUrls.length > 1
@@ -1478,12 +1665,33 @@ export default function ImageStudio({
       {/* ── CENTRAL GALLERY AREA ── */}
       <div className="flex-1 w-full max-w-7xl mx-auto overflow-y-auto custom-scrollbar pb-40 lg:pb-32 px-2">
         {history.length > 0 ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6 w-full pt-4 animate-fade-in-up">
-            {history.map((entry, idx) => (
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3 md:gap-6 w-full pt-4 animate-fade-in-up">
+            {history.map((entry, idx) => {
+              if (isPendingImageJob(entry)) {
+                return (
+                  <ImageGenerationPendingCard
+                    key={entry.id || idx}
+                    entry={entry}
+                    queuePosition={getImageJobQueuePosition(history, entry.id)}
+                    copy={copy}
+                    onDelete={
+                      entry.status === IMAGE_JOB_STATUS.FAILED
+                        ? () => {
+                            setLocalHistory((prev) =>
+                              prev.filter((item) => item.id !== entry.id),
+                            );
+                          }
+                        : undefined
+                    }
+                  />
+                );
+              }
+
+              return (
               <div
                 key={entry.id || idx}
                 className="relative group rounded-lg overflow-hidden border border-white/10 bg-[#0a0a0a] shadow-xl hover:border-primary/50 transition-all duration-300 flex flex-col cursor-pointer"
-                onClick={() => setFullscreenUrl(entry.url)}
+                onClick={() => entry.url && openOutputPreview(entry)}
               >
                 <img
                   src={entry.url}
@@ -1498,6 +1706,20 @@ export default function ImageStudio({
                     imageUrl={entry.url}
                     onCopyError={onGenerationError}
                   />
+                  <button
+                    type="button"
+                    title={copy.gallery.editWithPrompt}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      beginEditFromEntry(entry);
+                    }}
+                    className="p-2 bg-black/60 backdrop-blur-md rounded-full text-white hover:bg-[#22d3ee] hover:text-black transition-all border border-white/10"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                      <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                    </svg>
+                  </button>
                   <button
                     type="button"
                     title={copy.gallery.download}
@@ -1538,6 +1760,11 @@ export default function ImageStudio({
                   onCopyError={onGenerationError}
                   actions={[
                     {
+                      kind: "edit",
+                      label: copy.gallery.editWithPrompt,
+                      onSelect: () => beginEditFromEntry(entry),
+                    },
+                    {
                       kind: "download",
                       label: copy.gallery.download,
                       onSelect: () =>
@@ -1573,7 +1800,8 @@ export default function ImageStudio({
                   </div>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
           <div className="flex flex-col items-center justify-center h-full animate-fade-in-up transition-all duration-700 min-h-[50vh]">
@@ -1724,6 +1952,17 @@ export default function ImageStudio({
         />
       ) : (
       <PromptComposer>
+          {activeImageJobs > 0 ? (
+            <div className="flex justify-center pb-0.5">
+              <span data-ogi-video-jobs-chip>
+                {(activeImageJobs === 1
+                  ? copy.jobStatus?.rendersInProgress ?? "{count} render in progress"
+                  : copy.jobStatus?.rendersInProgressPlural ??
+                    "{count} renders in progress"
+                ).replace("{count}", String(activeImageJobs))}
+              </span>
+            </div>
+          ) : null}
           {/* Top row: upload picker + textarea */}
           <div className="flex flex-col gap-3">
             {/* Inline list of uploaded files */}
@@ -2012,33 +2251,15 @@ export default function ImageStudio({
       </PromptComposer>
       )}
 
-      {/* ── FULLSCREEN IMAGE MODAL ── */}
-      {fullscreenUrl && (
-        <div 
-          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/95 backdrop-blur-sm animate-fade-in"
-          onClick={() => setFullscreenUrl(null)}
-        >
-          <button
-            type="button"
-            className="absolute top-6 right-6 p-3 bg-white/10 hover:bg-white/20 rounded-full text-white transition-colors border border-white/10"
-            onClick={(e) => {
-              e.stopPropagation();
-              setFullscreenUrl(null);
-            }}
-          >
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="18" y1="6" x2="6" y2="18" />
-              <line x1="6" y1="6" x2="18" y2="18" />
-            </svg>
-          </button>
-          <img
-            src={fullscreenUrl}
-            alt={copy.fullscreen.previewAlt}
-            className="max-w-[95vw] max-h-[95vh] rounded-2xl shadow-2xl object-contain animate-scale-up" 
-            onClick={(e) => e.stopPropagation()}
-          />
-        </div>
-      )}
+      <StudioOutputPreviewModal
+        open={Boolean(outputPreview?.url)}
+        mediaType="image"
+        url={outputPreview?.url}
+        prompt={outputPreview?.prompt}
+        copy={copy.fullscreen}
+        onClose={() => setOutputPreview(null)}
+        onEdit={() => beginEditFromEntry(outputPreview?.entry)}
+      />
 
       {/* ── DRAW CANVAS MODAL ── */}
       <DrawModal

@@ -1,14 +1,24 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import toast, { Toaster } from "react-hot-toast";
-import { generateAudio, uploadFile } from "../muapi.js";
+import { generateAudio, estimateAudioCost, uploadFile } from "../muapi.js";
 import { formatErrorMessage } from "../utils/formatError.js";
 import { scopedPersistKey, migrateLegacyPersistKey } from "../persistKey.js";
 import { audioModels, getAudioModelById } from "../models.js";
+import {
+  filterAudioModelsForProvider,
+  formatAudioPickerCostLabel,
+} from "../audioGenerativeProviders.js";
 import en from "../messages/en/audioStudio.json";
 import zh from "../messages/zh/audioStudio.json";
 import { resolveCopy } from "../i18nUtils";
+
+function styleHintFromPrompt(prompt) {
+  const text = String(prompt ?? "").trim();
+  if (/instrumental|piano|no vocal/i.test(text)) return "instrumental, light piano, no vocals";
+  return text.slice(0, 120) || "instrumental";
+}
 
 // ---------------------------------------------------------------------------
 // Upload button states
@@ -191,7 +201,7 @@ function AudioFileUploader({ label, value, onChange, apiKey, copy = en }) {
             ? "border-primary bg-primary/15 shadow-[0_0_15px_rgba(34,211,238,0.15)]"
             : uploadState === UPLOAD_STATE.READY
             ? "border-primary/60 bg-primary/10 shadow-[0_0_15px_rgba(34,211,238,0.05)]"
-            : "border-zinc-700 bg-zinc-900 hover:bg-zinc-850 hover:border-primary/50"
+            : "border-zinc-700 bg-zinc-900 hover:bg-zinc-800 hover:border-primary/50"
         }`}
       >
         <input
@@ -531,17 +541,25 @@ function PremiumAudioPlayer({ url, title, copy = en }) {
 // ---------------------------------------------------------------------------
 export default function AudioStudio({
   apiKey,
+  apiProviderId = "muapi-proxy",
   storageScope = null,
   onGenerationStart,
   onGenerationEnd,
   onGenerationComplete,
   onGenerationError,
   historyItems,
+  initialPrompt = null,
+  initialModelId = null,
+  autoGenerateToken = null,
   droppedFiles,
   onFilesHandled,
   locale = "en",
 }) {
   const copy = resolveCopy(en, zh, locale);
+  const visibleAudioModels = useMemo(
+    () => filterAudioModelsForProvider(audioModels, apiProviderId),
+    [apiProviderId],
+  );
   const LEGACY_PERSIST_KEY = "hg_audio_studio_persistent";
   const PERSIST_KEY = scopedPersistKey(LEGACY_PERSIST_KEY, apiKey, storageScope);
   useEffect(() => {
@@ -549,10 +567,13 @@ export default function AudioStudio({
   }, [PERSIST_KEY]);
 
   // ── Mode & model state ──────────────────────────────────────────────────
-  const [selectedModelId, setSelectedModelId] = useState(audioModels[0]?.id ?? "");
+  const [selectedModelId, setSelectedModelId] = useState(visibleAudioModels[0]?.id ?? "");
   const [params, setParams] = useState({});
   const [openDropdown, setOpenDropdown] = useState(false);
   const [openParamDropdown, setOpenParamDropdown] = useState(null);
+  const [pickerCostByModelId, setPickerCostByModelId] = useState({});
+  const [selectedCostEstimate, setSelectedCostEstimate] = useState(null);
+  const [costEstimateError, setCostEstimateError] = useState(null);
   const modelBtnRef = useRef(null);
   const sidebarRef = useRef(null);
 
@@ -582,20 +603,115 @@ export default function AudioStudio({
 
   const selectedModel = getAudioModelById(selectedModelId);
 
+  useEffect(() => {
+    if (!visibleAudioModels.length) {
+      setSelectedModelId("");
+      return;
+    }
+    if (!visibleAudioModels.some((model) => model.id === selectedModelId)) {
+      setSelectedModelId(visibleAudioModels[0].id);
+    }
+  }, [apiProviderId, visibleAudioModels, selectedModelId]);
+
+  const buildEstimateParams = useCallback(
+    (modelId, currentParams) => ({
+      ...currentParams,
+      _modelId: modelId,
+    }),
+    [],
+  );
+
+  useEffect(() => {
+    if (!selectedModelId || !apiKey) {
+      setSelectedCostEstimate(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      estimateAudioCost(apiKey, buildEstimateParams(selectedModelId, params), controller.signal)
+        .then((estimate) => {
+          setSelectedCostEstimate(estimate);
+          setCostEstimateError(null);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          setSelectedCostEstimate(null);
+          setCostEstimateError(err instanceof Error ? err.message : String(err));
+        });
+    }, 350);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [apiKey, selectedModelId, params, buildEstimateParams]);
+
+  useEffect(() => {
+    if (!openDropdown || !apiKey || visibleAudioModels.length === 0) return;
+    let cancelled = false;
+    const run = async () => {
+      const entries = await Promise.all(
+        visibleAudioModels.map(async (model) => {
+          try {
+            const estimate = await estimateAudioCost(
+              apiKey,
+              buildEstimateParams(model.id, params),
+            );
+            return [model.id, estimate];
+          } catch {
+            return [model.id, null];
+          }
+        }),
+      );
+      if (cancelled) return;
+      setPickerCostByModelId(Object.fromEntries(entries));
+    };
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [openDropdown, apiKey, visibleAudioModels, params, buildEstimateParams]);
+
   // ── Initialize params when model changes ──────────────────────────────
   useEffect(() => {
     if (!selectedModel) return;
+    const launch = typeof initialPrompt === "string" ? initialPrompt.trim() : "";
     const initial = {};
     Object.entries(selectedModel.inputs || {}).forEach(([key, schema]) => {
       // Don't overwrite parameters like vocal upload, list etc. if they are already in state
-      if (params[key] !== undefined) {
+      if (params[key] !== undefined && !(launch && (key === "prompt" || key === "text" || key === "lyrics"))) {
         initial[key] = params[key];
+      } else if (launch && (key === "prompt" || key === "text" || key === "lyrics")) {
+        initial[key] = launch;
       } else {
         initial[key] = schema.default !== undefined ? schema.default : "";
       }
     });
+    if (launch) {
+      for (const field of selectedModel.required || []) {
+        if (!initial[field]) {
+          initial[field] = field === "style" || field === "tags" ? styleHintFromPrompt(launch) : launch;
+        }
+      }
+    }
     setParams(initial);
   }, [selectedModelId]); // Only reset when model ID changes
+
+  useEffect(() => {
+    const launch = typeof initialPrompt === "string" ? initialPrompt.trim() : "";
+    if (!launch || !selectedModel) return;
+    setParams((prev) => {
+      const next = { ...prev };
+      for (const key of ["prompt", "text", "lyrics"]) {
+        if (selectedModel.inputs?.[key]) next[key] = launch;
+      }
+      for (const field of selectedModel.required || []) {
+        if (!next[field]) {
+          next[field] = field === "style" || field === "tags" ? styleHintFromPrompt(launch) : launch;
+        }
+      }
+      return next;
+    });
+  }, [initialPrompt, selectedModelId]);
 
   // ── Persistence: Load ────────────────────────────────────────────────────
   useEffect(() => {
@@ -603,8 +719,10 @@ export default function AudioStudio({
       const stored = localStorage.getItem(PERSIST_KEY);
       if (stored) {
         const data = JSON.parse(stored);
-        if (data.selectedModelId) setSelectedModelId(data.selectedModelId);
-        if (data.params) setParams(data.params);
+        const handoffPrompt = typeof initialPrompt === "string" ? initialPrompt.trim() : "";
+        const handoffLaunch = Boolean(handoffPrompt || initialModelId || autoGenerateToken);
+        if (data.selectedModelId && !initialModelId && !handoffLaunch) setSelectedModelId(data.selectedModelId);
+        if (data.params && !handoffPrompt) setParams(data.params);
         if (data.internalHistory) setInternalHistory(data.internalHistory);
         if (data.activeResultUrl) setActiveResultUrl(data.activeResultUrl);
         if (data.activeResultTitle) setActiveResultTitle(data.activeResultTitle);
@@ -614,6 +732,15 @@ export default function AudioStudio({
       console.warn("Failed to load AudioStudio persistence:", err);
     }
   }, []);
+
+  const appliedInitialModelRef = useRef(null);
+  useEffect(() => {
+    if (typeof initialModelId !== "string" || !initialModelId) return;
+    if (!visibleAudioModels.some((model) => model.id === initialModelId)) return;
+    if (appliedInitialModelRef.current === initialModelId) return;
+    appliedInitialModelRef.current = initialModelId;
+    setSelectedModelId(initialModelId);
+  }, [initialModelId, visibleAudioModels]);
 
   // ── Persistence: Save ────────────────────────────────────────────────────
   useEffect(() => {
@@ -751,6 +878,21 @@ export default function AudioStudio({
     }
   };
 
+  const firedAutoGenerateTokenRef = useRef(null);
+  useEffect(() => {
+    if (!autoGenerateToken || isGenerating) return;
+    if (firedAutoGenerateTokenRef.current === autoGenerateToken) return;
+    const launch = typeof initialPrompt === "string" ? initialPrompt.trim() : "";
+    if (!launch || !selectedModel) return;
+    const promptValue = params.prompt || params.text || params.lyrics || "";
+    if (String(promptValue).trim() !== launch) return;
+    for (const field of selectedModel.required || []) {
+      if (!params[field] || (Array.isArray(params[field]) && params[field].length === 0)) return;
+    }
+    firedAutoGenerateTokenRef.current = autoGenerateToken;
+    void handleGenerate();
+  }, [autoGenerateToken, isGenerating, initialPrompt, selectedModel, params]);
+
   const handleNew = () => {
     setView("input");
     setActiveResultUrl(null);
@@ -759,10 +901,10 @@ export default function AudioStudio({
   };
 
   return (
-    <div className="w-full h-full flex bg-app-bg text-white overflow-hidden relative">
+    <div className="w-full h-full flex flex-col lg:flex-row bg-app-bg text-white overflow-hidden relative">
       
       {/* ─── LEFT CONFIGURATION SIDEBAR ─── */}
-      <div ref={sidebarRef} className="w-full lg:w-[400px] border-r border-zinc-900 flex flex-col bg-zinc-950/40 backdrop-blur-lg flex-shrink-0 z-30">
+      <div ref={sidebarRef} className="order-2 lg:order-1 relative h-[46%] min-h-[220px] w-full lg:h-full lg:w-[400px] border-r border-zinc-900 flex flex-col bg-zinc-950/40 backdrop-blur-lg flex-shrink-0 z-30">
         <div className="p-6 overflow-y-auto flex-1 custom-scrollbar space-y-6 pb-24">
           
           {/* Model Selector */}
@@ -774,17 +916,26 @@ export default function AudioStudio({
               ref={modelBtnRef}
               type="button"
               onClick={() => setOpenDropdown(!openDropdown)}
-              className="w-full bg-zinc-900 border border-zinc-700 rounded px-4 py-3.5 text-sm text-left font-bold text-white flex items-center justify-between hover:bg-zinc-850 hover:border-primary/50 transition-all"
+              className="w-full bg-zinc-900 border border-zinc-700 rounded px-4 py-3.5 text-sm text-left font-bold text-white flex items-center justify-between hover:bg-zinc-800 hover:border-primary/50 transition-all"
             >
-              <span>{selectedModel?.name ?? copy.sidebar.selectModel}</span>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className={`transition-transform duration-200 ${openDropdown ? 'rotate-180' : ''}`}>
-                <polyline points="6 9 12 15 18 9" />
-              </svg>
+              <span className="truncate">{selectedModel?.name ?? copy.sidebar.selectModel}</span>
+              <span className="flex items-center gap-2 shrink-0">
+                {selectedCostEstimate ? (
+                  <span className="text-[10px] font-mono text-zinc-400">
+                    {formatAudioPickerCostLabel(selectedCostEstimate, {
+                      freeLabel: copy.costEstimate?.unknown ?? "—",
+                    })}
+                  </span>
+                ) : null}
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className={`transition-transform duration-200 ${openDropdown ? 'rotate-180' : ''}`}>
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </span>
             </button>
 
             {openDropdown && (
               <div className="absolute left-0 right-0 mt-2 z-50 bg-[#161618] border border-zinc-700 rounded shadow-3xl max-h-60 overflow-y-auto custom-scrollbar p-1.5">
-                {audioModels.map((model) => (
+                {visibleAudioModels.map((model) => (
                   <button
                     key={model.id}
                     type="button"
@@ -796,7 +947,14 @@ export default function AudioStudio({
                       model.id === selectedModelId ? "text-primary bg-primary/10 border-primary/20" : "text-zinc-200 border-transparent hover:bg-zinc-900 hover:text-white"
                     }`}
                   >
-                    <span>{model.name}</span>
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="truncate">{model.name}</span>
+                      <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                        {formatAudioPickerCostLabel(pickerCostByModelId[model.id], {
+                          freeLabel: copy.costEstimate?.unknown ?? "…",
+                        })}
+                      </span>
+                    </span>
                     {model.description && (
                       <span className="text-[10px] text-zinc-300 truncate max-w-[320px] font-normal">
                         {model.description}
@@ -971,6 +1129,7 @@ export default function AudioStudio({
                   <div key={key} className="space-y-2">
                     <label className="block text-xs font-bold text-zinc-200 uppercase tracking-wider">
                       {schema.title || copy.sidebar.lyricsPromptLabel}
+                      {(selectedModel.required || []).includes(key) ? " *" : ""}
                     </label>
                     <textarea
                       value={params[key] || ""}
@@ -1001,6 +1160,7 @@ export default function AudioStudio({
                 <div key={key} className="space-y-2">
                   <label className="block text-xs font-bold text-zinc-200 uppercase tracking-wider">
                     {schema.title || key}
+                    {(selectedModel?.required || []).includes(key) ? " *" : ""}
                   </label>
                   <input
                     type={isNumber ? "number" : "text"}
@@ -1025,7 +1185,20 @@ export default function AudioStudio({
         </div>
 
         {/* Dynamic Cost & Generate Section */}
-        <div className="p-4 border-t border-zinc-900 bg-zinc-950/80 backdrop-blur-xl absolute bottom-0 left-0 w-full lg:w-[400px] z-40">
+        <div className="p-4 border-t border-zinc-900 bg-zinc-950/80 backdrop-blur-xl absolute bottom-0 left-0 w-full z-40 space-y-2">
+          {selectedCostEstimate ? (
+            <p className="text-[11px] text-zinc-400 text-center font-mono">
+              {copy.costEstimate?.ready?.replace(
+                "{amount}",
+                formatAudioPickerCostLabel(selectedCostEstimate, {
+                  freeLabel: copy.costEstimate?.unknown ?? "—",
+                }),
+              ) ??
+                `Estimated: ${formatAudioPickerCostLabel(selectedCostEstimate)}`}
+            </p>
+          ) : costEstimateError ? (
+            <p className="text-[11px] text-zinc-500 text-center">{copy.costEstimate?.unavailable ?? costEstimateError}</p>
+          ) : null}
           <button
             type="button"
             onClick={handleGenerate}
@@ -1049,12 +1222,12 @@ export default function AudioStudio({
         </div>
       </div>
       {/* ─── RIGHT CONTENT AREA ─── */}
-      <div className="flex-1 flex flex-col min-w-0 h-full relative z-20">
+      <div className="order-1 lg:order-2 flex-1 flex flex-col min-w-0 min-h-0 h-full relative z-20">
         
         {/* Main Display panel */}
         <div className="flex-1 overflow-y-auto custom-scrollbar p-6 lg:p-10 flex flex-col justify-between">
           
-          <div className="flex-1 flex items-center justify-center min-h-[400px] mb-8">
+          <div className="flex-1 flex items-center justify-center min-h-0 lg:min-h-[400px] mb-8">
             
             {/* 1. Error Display */}
             {generateError && (
@@ -1102,7 +1275,7 @@ export default function AudioStudio({
               <div className="flex flex-col items-center gap-6 max-w-md text-center p-8 bg-zinc-900/40 border border-zinc-800 rounded backdrop-blur-sm relative group animate-fade-in-up">
                 {/* Glow behind the icon */}
                 <div className="absolute inset-0 bg-primary/5 blur-3xl rounded-full opacity-25 group-hover:opacity-40 transition-opacity duration-1000 pointer-events-none" />
-                <div className="w-20 h-20 bg-zinc-900 border border-zinc-705 rounded flex items-center justify-center shadow-inner relative z-10 transition-transform duration-500 group-hover:scale-105">
+                <div className="w-20 h-20 bg-zinc-900 border border-zinc-700 rounded flex items-center justify-center shadow-inner relative z-10 transition-transform duration-500 group-hover:scale-105">
                   <MusicIcon className="text-primary w-8 h-8 filter drop-shadow-[0_0_8px_rgba(34,211,238,0.3)]" />
                 </div>
                 <div className="relative z-10">
@@ -1120,7 +1293,7 @@ export default function AudioStudio({
                 <div className="flex items-center justify-between px-1">
                   <button
                     onClick={handleNew}
-                    className="text-xs font-bold text-zinc-200 hover:text-primary flex items-center gap-2 transition-all bg-zinc-905 border border-zinc-700 hover:border-primary/30 px-4 py-2 rounded-full"
+                    className="text-xs font-bold text-zinc-200 hover:text-primary flex items-center gap-2 transition-all bg-zinc-900 border border-zinc-700 hover:border-primary/30 px-4 py-2 rounded-full"
                     type="button"
                   >
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -1150,7 +1323,7 @@ export default function AudioStudio({
                   <div
                     key={entry.id || idx}
                     onClick={() => handleSelectHistory(entry, idx)}
-                    className={`p-3.5 bg-zinc-900 border rounded cursor-pointer transition-all flex flex-col justify-between h-28 border-zinc-700/80 hover:bg-zinc-850 hover:border-zinc-500 ${
+                    className={`p-3.5 bg-zinc-900 border rounded cursor-pointer transition-all flex flex-col justify-between h-28 border-zinc-700/80 hover:bg-zinc-800 hover:border-zinc-500 ${
                       activeResultUrl === entry.url && view === "result"
                         ? "border-primary bg-primary/5 shadow-glow"
                         : ""

@@ -26,9 +26,11 @@
   },
   "jobStatus": {
     "rendering": "Rendering",
+    "finalizing": "Finalizing",
     "queued": "Queued",
     "queuedPosition": "Queued · position {position}",
     "estimatedTime": "Est. ~2 min",
+    "estimatedTimeMinutes": "Est. ~{minutes} min",
     "rendersInProgress": "{count} render in progress",
     "rendersInProgressPlural": "{count} renders in progress",
     "describeNext": "Describe your next video…",
@@ -41,6 +43,8 @@
     "motion": "Describe the motion",
     "motionOptional": "Describe the motion (optional)",
     "videoReadyRemoveWatermark": "Video ready — click Generate to remove watermark",
+    "uploadSourceVideo": "Upload a source video using the + button, then choose a target language.",
+    "targetLanguage": "Target language",
     "motionOrEffect": "Describe the motion or effect",
     "motionOrEffectOptional": "Describe the motion or effect (optional)",
     "optionalContinueVideo": "Optional: describe how to continue the video...",
@@ -74,6 +78,7 @@
     "continuingGeneration": "Continuing the previous {family} generation"
   },
   "gallery": {
+    "editWithPrompt": "Edit with prompt",
     "download": "Download",
     "extend": "Extend",
     "extendSeedance": "Extend this video using Seedance 2.0 Extend",
@@ -585,5 +590,12 @@
         "description": "Describe what to leave out."
       }
     }
+  },
+  "fullscreen": {
+    "previewAlt": "Video preview",
+    "previewTitle": "Video preview",
+    "editWithPrompt": "Edit with prompt",
+    "close": "Close",
+    "originalPrompt": "Original"
   }
 }

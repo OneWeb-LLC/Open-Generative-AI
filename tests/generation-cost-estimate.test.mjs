@@ -29,7 +29,7 @@ test('estimateConfiguredVideoCost for comfy-runpod uses model rates', () => {
 test('estimateConfiguredVideoCost for vercel gateway resolves slug from catalog model', () => {
   const estimate = estimateConfiguredVideoCost({
     providerId: 'vercel-ai-gateway',
-    modelId: 'veo-3.1',
+    modelId: 'veo3.1-text-to-video',
     duration: 8,
   });
   assert.ok(estimate);
